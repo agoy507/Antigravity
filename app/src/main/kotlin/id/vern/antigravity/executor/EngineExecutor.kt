@@ -12,6 +12,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.util.Collections
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -205,11 +206,17 @@ object EngineExecutor {
         } catch (e: Exception) {}
     }
 
+    /**
+     * Menjalankan binary `agy` resmi. Bila [isLogin] true, proses dicatat di slot
+     * login khusus ([activeLoginProcess]) supaya tidak direbut/dimatikan oleh
+     * turn agent atau query model yang memakai slot biasa.
+     */
     suspend fun executeAgy(
         context: Context,
         args: List<String>,
         workingDir: File? = null,
         appDataDirOverride: File? = null,
+        isLogin: Boolean = false,
         onOutputLine: (String, Boolean) -> Unit
     ): Int = withContext(Dispatchers.IO) {
         val filesDir = context.filesDir
@@ -334,7 +341,7 @@ object EngineExecutor {
                 env["APPLICATION_ID"] = context.packageName
                 env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
 
-                streamProcess(pb, onOutputLine)
+                streamProcess(pb, onOutputLine, isLogin)
             } catch (e: Exception) {
                 onOutputLine("Direct engine execution failed: ${e.message}", true)
                 -1
@@ -387,7 +394,7 @@ object EngineExecutor {
                 env["AGY_APPLICATION_ID"] = context.packageName
                 env["APPLICATION_ID"] = context.packageName
                 env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
-                streamProcess(pb, onOutputLine)
+                streamProcess(pb, onOutputLine, isLogin)
             } catch (e: Exception) {
                 onOutputLine("Engine wrapper execution failed: ${e.message}", true)
                 -1
@@ -401,7 +408,45 @@ object EngineExecutor {
     @Volatile
     private var activeAgyProcess: Process? = null
 
+    /**
+     * FORK (perbaikan login 2026-12-02): slot proses KHUSUS untuk login CLI
+     * (`agy acp --login`), TERPISAH dari slot turn agent / query model.
+     *
+     * Sebelumnya satu slot global `activeAgyProcess` dipakai bersama: query model
+     * atau turn agent yang jalan bersamaan dengan login akan merebut slot itu,
+     * lalu mengosongkannya saat selesai — handle proses login hilang dan
+     * `writeToAgyStdin` gagal walau proses login sebenarnya masih hidup.
+     * Lebih parah: `runCliQuery` memanggil `stopAgyProcess()` saat timeout, yang
+     * akan mematikan paksa proses login bila slot sedang menunjuk ke sana.
+     * Dengan slot terpisah, `stopAgyProcess()` (turn agent / terminal / query)
+     * tidak pernah menyentuh proses login.
+     */
+    @Volatile
+    private var activeLoginProcess: Process? = null
+
+    /** Exit code proses login terakhir yang selesai (null bila belum pernah selesai). */
+    @Volatile
+    private var lastLoginExitCode: Int? = null
+
+    /** Ekor stderr proses login terakhir (untuk diagnosis, mis. "login cancelled"). */
+    @Volatile
+    private var lastLoginStderrTail: String = ""
+
+    private val loginStderrLines = Collections.synchronizedList(mutableListOf<String>())
+
     fun isAgyRunning(): Boolean = activeAgyProcess != null
+
+    /** Proses login CLI (`agy acp --login`) masih hidup? */
+    fun isLoginProcessRunning(): Boolean {
+        return try {
+            activeLoginProcess?.isAlive == true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** (exitCode, ekor stderr) proses login terakhir yang selesai. */
+    fun getLoginExitInfo(): Pair<Int?, String> = Pair(lastLoginExitCode, lastLoginStderrTail)
 
     fun stopAgyProcess() {
         try {
@@ -421,9 +466,31 @@ object EngineExecutor {
         }
     }
 
+    /** Matikan paksa proses login CLI (hanya dipakai saat pengguna membatalkan login). */
+    fun stopLoginProcess() {
+        try {
+            activeLoginProcess?.destroyForcibly()
+        } catch (e: Exception) {}
+        activeLoginProcess = null
+    }
+
+    /** Tulis ke stdin proses LOGIN (bukan turn agent). False bila proses login tidak hidup. */
+    fun writeToLoginStdin(input: String): Boolean {
+        val p = activeLoginProcess ?: return false
+        return try {
+            if (!p.isAlive) return false
+            p.outputStream.write((input.trim() + "\n").toByteArray(Charsets.UTF_8))
+            p.outputStream.flush()
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     private fun streamProcess(
         pb: ProcessBuilder,
-        onOutputLine: (String, Boolean) -> Unit
+        onOutputLine: (String, Boolean) -> Unit,
+        isLogin: Boolean = false
     ): Int {
         val process = try {
             pb.start()
@@ -431,7 +498,14 @@ object EngineExecutor {
             onOutputLine("Failed to launch process: ${e.message}", true)
             return -1
         }
-        activeAgyProcess = process
+        if (isLogin) {
+            activeLoginProcess = process
+            lastLoginExitCode = null
+            lastLoginStderrTail = ""
+            loginStderrLines.clear()
+        } else {
+            activeAgyProcess = process
+        }
 
         try {
             val stdoutThread = Thread {
@@ -450,7 +524,13 @@ object EngineExecutor {
                     BufferedReader(InputStreamReader(process.errorStream, Charsets.UTF_8)).use { reader ->
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
-                            line?.let { onOutputLine(it, true) }
+                            line?.let {
+                                if (isLogin) {
+                                    loginStderrLines.add(it)
+                                    if (loginStderrLines.size > 8) loginStderrLines.removeAt(0)
+                                }
+                                onOutputLine(it, true)
+                            }
                         }
                     }
                 } catch (e: Exception) {}
@@ -469,9 +549,15 @@ object EngineExecutor {
 
             try { stdoutThread.join(1000) } catch (e: Exception) {}
             try { stderrThread.join(1000) } catch (e: Exception) {}
+            if (isLogin) {
+                lastLoginExitCode = exitCode
+                lastLoginStderrTail = loginStderrLines.takeLast(3).joinToString(" | ")
+            }
             return exitCode
         } finally {
-            activeAgyProcess = null
+            // Hanya slot milik pemanggilan ini yang dikosongkan — proses login dan
+            // proses turn agent tidak boleh saling menghapus handle satu sama lain.
+            if (isLogin) activeLoginProcess = null else activeAgyProcess = null
         }
     }
 

@@ -186,6 +186,7 @@ fun ChatScreen(
     val showAuthDialog by viewModel.showGoogleSignInDialog.collectAsStateWithLifecycle()
     val pendingAuthUrl by viewModel.pendingAuthUrl.collectAsStateWithLifecycle()
     val cliDetectedEmail by viewModel.cliDetectedEmail.collectAsStateWithLifecycle()
+    val isCliLoginRunning by viewModel.isCliLoginRunning.collectAsStateWithLifecycle()
     val showModelSelector by viewModel.showModelSelector.collectAsStateWithLifecycle()
     val isPinned by viewModel.isConversationPinned.collectAsStateWithLifecycle()
     val userQuotaSummary by viewModel.userQuotaSummary.collectAsStateWithLifecycle()
@@ -1896,6 +1897,7 @@ fun ChatScreen(
             authError = authError,
             pendingAuthUrl = pendingAuthUrl,
             cliDetectedEmail = cliDetectedEmail,
+            isCliLoginRunning = isCliLoginRunning,
             onDismissRequest = { viewModel.dismissGoogleSignInDialog() },
             onLaunchSignIn = { emailHint -> viewModel.startGoogleSignIn(context, emailHint) },
             onConfirmCode = { code -> viewModel.exchangeManualAuthCode(context, code) }

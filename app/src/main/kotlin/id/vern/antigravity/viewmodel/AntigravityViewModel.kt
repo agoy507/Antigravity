@@ -252,6 +252,7 @@ class AntigravityViewModel : ViewModel() {
     val showGoogleSignInDialog: StateFlow<Boolean> = authDelegate.showGoogleSignInDialog
     val pendingAuthUrl: StateFlow<String?> = authDelegate.pendingAuthUrl
     val cliDetectedEmail: StateFlow<String?> = authDelegate.cliDetectedEmail
+    val isCliLoginRunning: StateFlow<Boolean> = authDelegate.isCliLoginRunning
     val userEmail: StateFlow<String?> = authDelegate.userEmail
     val userName: StateFlow<String> = authDelegate.userName
     val userPicture: StateFlow<String?> = authDelegate.userPicture
@@ -684,7 +685,6 @@ class AntigravityViewModel : ViewModel() {
     fun startGoogleSignIn(context: Context, emailHint: String? = null) =
         authDelegate.startGoogleSignIn(
             context = context,
-            scope = viewModelScope,
             emailHint = emailHint,
             onSuccess = { email ->
                 mutableUserQuotaSummary.value = null
@@ -696,7 +696,7 @@ class AntigravityViewModel : ViewModel() {
                 restartCoreService(context)
                 refreshCliModels(context, force = true)
                 addLog("Auth", "Google sign-in successful: $email")
-                Toast.makeText(context, context.getString(R.string.auth_signed_in_success, email ?: ""), Toast.LENGTH_SHORT).show()
+                Toast.makeText(context.applicationContext, context.getString(R.string.auth_signed_in_success, email ?: ""), Toast.LENGTH_SHORT).show()
                 viewModelScope.launch {
                     delay(2500)
                     refreshUserQuota(context)
@@ -747,7 +747,7 @@ class AntigravityViewModel : ViewModel() {
                 restartCoreService(context)
                 refreshCliModels(context, force = true)
                 addLog("Auth", "Google sign-in successful: $email")
-                Toast.makeText(context, context.getString(R.string.auth_signed_in_success, email ?: ""), Toast.LENGTH_SHORT).show()
+                Toast.makeText(context.applicationContext, context.getString(R.string.auth_signed_in_success, email ?: ""), Toast.LENGTH_SHORT).show()
                 viewModelScope.launch {
                     delay(2500)
                     refreshUserQuota(context)

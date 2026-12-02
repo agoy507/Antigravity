@@ -69,6 +69,7 @@ fun GoogleSignInDialog(
     authError: String? = null,
     pendingAuthUrl: String? = null,
     cliDetectedEmail: String? = null,
+    isCliLoginRunning: Boolean = true,
     onDismissRequest: () -> Unit,
     onLaunchSignIn: (String?) -> Unit,
     onConfirmCode: ((String) -> Unit)? = null
@@ -259,7 +260,10 @@ fun GoogleSignInDialog(
                                         authCode = ""
                                     }
                                 },
-                                enabled = authCode.isNotBlank(),
+                                // Tombol kirim hanya aktif bila proses login CLI
+                                // benar-benar masih berjalan; bila proses sudah
+                                // mati, menekan tombol ini hanya akan gagal.
+                                enabled = authCode.isNotBlank() && isCliLoginRunning,
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
@@ -267,6 +271,14 @@ fun GoogleSignInDialog(
                                 )
                             ) {
                                 Text(text = stringResource(id = R.string.google_signin_submit), fontWeight = FontWeight.Bold)
+                            }
+                            if (!isCliLoginRunning) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = stringResource(id = R.string.google_signin_no_login_process),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
                             }
                             if (!cliDetectedEmail.isNullOrBlank()) {
                                 Spacer(modifier = Modifier.height(10.dp))

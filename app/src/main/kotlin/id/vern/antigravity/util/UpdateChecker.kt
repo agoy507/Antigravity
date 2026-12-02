@@ -30,7 +30,7 @@ class UpdateChecker(private val context: Context) {
     companion object {
         const val OTA_NOTIFICATION_CHANNEL_ID = "ota_updates_channel"
         const val OTA_NOTIFICATION_ID = 1009
-        const val GITHUB_OWNER = "KuatoDev"
+        const val GITHUB_OWNER = "agoy507"
         const val GITHUB_REPO = "Antigravity"
     }
 
@@ -288,22 +288,34 @@ class UpdateChecker(private val context: Context) {
         }
     }
 
+    /**
+     * FORK (perbaikan 2026-12-02): tiap segmen dibandingkan dari ANGKA DEPANNYA
+     * saja. Versi fork "1.0.3-fork" segmen ketiganya "3-fork" → 3 (bukan 0 seperti
+     * dulu, saat "3-fork".toIntOrNull() gagal dan jatuh ke 0 — akibatnya remote
+     * v1.0.2 yang segmen ketiganya 2 dianggap "lebih baru" dari 1.0.3-fork dan
+     * dialog update muncul terus walau fork sudah lebih baru).
+     * Awalan "v" hanya dihapus bila di depan (bukan semua huruf v di mana saja).
+     */
     private fun isNewerVersion(currentVersion: String, remoteVersion: String): Boolean {
         try {
-            val cleanCurrent = currentVersion.lowercase().replace("v", "")
-            val cleanRemote = remoteVersion.lowercase().replace("v", "")
-            val currentParts = cleanCurrent.split(".")
-            val remoteParts = cleanRemote.split(".")
+            fun numericSegments(version: String): List<Int> {
+                val clean = version.trim().lowercase().removePrefix("v")
+                return clean.split(".").map { part ->
+                    part.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+                }
+            }
+            val currentParts = numericSegments(currentVersion)
+            val remoteParts = numericSegments(remoteVersion)
             val maxLength = maxOf(currentParts.size, remoteParts.size)
             for (i in 0 until maxLength) {
-                val currentPart = if (i < currentParts.size) currentParts[i].toIntOrNull() ?: 0 else 0
-                val remotePart = if (i < remoteParts.size) remoteParts[i].toIntOrNull() ?: 0 else 0
+                val currentPart = if (i < currentParts.size) currentParts[i] else 0
+                val remotePart = if (i < remoteParts.size) remoteParts[i] else 0
                 if (remotePart > currentPart) return true
                 else if (remotePart < currentPart) return false
             }
             return false
         } catch (e: Exception) {
-            return remoteVersion.replace("v", "") > currentVersion.replace("v", "")
+            return false
         }
     }
 

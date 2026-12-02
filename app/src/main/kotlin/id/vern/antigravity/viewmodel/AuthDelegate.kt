@@ -10,6 +10,8 @@ import id.vern.antigravity.oauth.AccountManager
 import id.vern.antigravity.oauth.OAuthManager
 import id.vern.antigravity.executor.EngineExecutor
 import id.vern.antigravity.service.AgyModelsService
+import id.vern.antigravity.service.CoreServerService
+import id.vern.antigravity.util.AppScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -65,6 +67,10 @@ class AuthDelegate {
     private val mutableCliDetectedEmail = MutableStateFlow<String?>(null)
     val cliDetectedEmail: StateFlow<String?> = mutableCliDetectedEmail.asStateFlow()
 
+    /** True selama proses login CLI (`agy acp --login`) masih hidup. */
+    private val mutableIsCliLoginRunning = MutableStateFlow(false)
+    val isCliLoginRunning: StateFlow<Boolean> = mutableIsCliLoginRunning.asStateFlow()
+
     @Volatile
     private var cliLoginJob: Job? = null
     @Volatile
@@ -91,10 +97,11 @@ class AuthDelegate {
     private fun cancelCliLogin() {
         cliLoginCancelled = true
         try {
-            EngineExecutor.stopAgyProcess()
+            EngineExecutor.stopLoginProcess()
         } catch (e: Exception) {}
         cliLoginJob?.cancel()
         cliLoginJob = null
+        mutableIsCliLoginRunning.value = false
         mutableIsAuthenticating.value = false
         mutablePendingAuthUrl.value = null
         mutableShowGoogleSignInDialog.value = false
@@ -188,10 +195,21 @@ class AuthDelegate {
     /**
      * Login lewat CLI resmi: menjalankan `agy acp --login` dan meneruskan outputnya.
      * [emailHint] adalah email yang diketik pengguna di dialog (metadata tampilan saja).
+     *
+     * PERBAIKAN LOGIN 2026-12-02 — dua penyebab mati-nya proses login saat pengguna
+     * pindah ke browser sudah diperbaiki di sini:
+     *  1. Job login jalan di [AppScope] (seumur proses aplikasi), BUKAN di viewModelScope
+     *     yang terikat Activity: bila Activity dihancurkan sistem selagi pengguna
+     *     authorize di browser, coroutine login tidak lagi dibatalkan — dan stdin
+     *     proses CLI tidak lagi tertutup (yang membuat CLI mati "login cancelled").
+     *  2. Proses login dicatat di slot khusus EngineExecutor (`isLogin = true`),
+     *     terpisah dari slot turn agent / query model, jadi tidak bisa direbut
+     *     atau dimatikan paksa oleh proses `agy` lain.
+     *  Foreground service juga dipastikan jalan sebelum login dimulai, supaya
+     *  proses aplikasi tetap hidup selama langkah browser.
      */
     fun startGoogleSignIn(
         context: Context,
-        scope: CoroutineScope,
         emailHint: String? = null,
         onSuccess: (String?) -> Unit,
         onLog: (String, String, Boolean) -> Unit
@@ -212,7 +230,14 @@ class AuthDelegate {
         cliLoginCancelled = false
         pendingLoginEmailHint = emailHint?.trim()?.takeIf { it.isNotBlank() }
 
-        val job = scope.launch {
+        // Foreground service menjaga proses aplikasi tetap hidup selama pengguna
+        // authorize di browser (aplikasi ke background).
+        try {
+            CoreServerService.startService(context)
+        } catch (e: Exception) {}
+
+        mutableIsCliLoginRunning.value = true
+        val job = AppScope.scope.launch {
             mutableIsAuthenticating.value = true
             mutableAuthError.value = null
             mutablePendingAuthUrl.value = null
@@ -234,28 +259,35 @@ class AuthDelegate {
             val authUrlRegex = "(https://accounts\\.google\\.com/o/oauth2/auth\\S+)".toRegex()
             val emailRegex = "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}".toRegex()
 
-            val exitCode = EngineExecutor.executeAgy(
-                context = context,
-                args = listOf("acp", "--login"),
-                appDataDirOverride = OAuthManager.cliDataDir(context, loginDataDir),
-                onOutputLine = { line, isError ->
-                    val trimmed = line.trim()
-                    val match = authUrlRegex.find(trimmed)
-                    if (match != null) {
-                        mutablePendingAuthUrl.value = match.value
-                        mutableShowGoogleSignInDialog.value = true
-                    }
-                    if (mutableCliDetectedEmail.value == null) {
-                        emailRegex.find(trimmed)?.value?.let { found ->
-                            if (!found.endsWith("@googleusercontent.com", ignoreCase = true)) {
-                                mutableCliDetectedEmail.value = found
+            val exitCode = try {
+                EngineExecutor.executeAgy(
+                    context = context,
+                    args = listOf("acp", "--login"),
+                    appDataDirOverride = OAuthManager.cliDataDir(context, loginDataDir),
+                    isLogin = true,
+                    onOutputLine = { line, isError ->
+                        val trimmed = line.trim()
+                        val match = authUrlRegex.find(trimmed)
+                        if (match != null) {
+                            mutablePendingAuthUrl.value = match.value
+                            mutableShowGoogleSignInDialog.value = true
+                        }
+                        if (mutableCliDetectedEmail.value == null) {
+                            emailRegex.find(trimmed)?.value?.let { found ->
+                                if (!found.endsWith("@googleusercontent.com", ignoreCase = true)) {
+                                    mutableCliDetectedEmail.value = found
+                                }
                             }
                         }
+                        onLog("Auth", line, isError)
                     }
-                    onLog("Auth", line, isError)
-                }
-            )
-            cliLoginJob = null
+                )
+            } catch (e: Exception) {
+                -1
+            } finally {
+                mutableIsCliLoginRunning.value = false
+                cliLoginJob = null
+            }
             mutableIsAuthenticating.value = false
 
             if (cliLoginCancelled) {
@@ -286,8 +318,15 @@ class AuthDelegate {
                 mutableShowGoogleSignInDialog.value = false
                 onSuccess(email)
             } else {
-                mutableAuthError.value = "Login tidak selesai (CLI tidak menulis token). Coba lagi."
-                onLog("Auth", "CLI login finished without writing a token (exit=$exitCode)", true)
+                // Proses login berhenti tanpa menulis token: tampilkan penyebab
+                // sebenarnya (exit code + ekor stderr CLI) dan kembalikan dialog
+                // ke state awal supaya pengguna bisa mulai login lagi — bukan
+                // jalan buntu dengan URL basi.
+                val (recordedExit, tail) = EngineExecutor.getLoginExitInfo()
+                val detail = tail.ifBlank { "tidak ada keterangan" }
+                mutableAuthError.value = "Proses login berhenti (exit=${recordedExit ?: exitCode}): $detail. Tekan 'Start Official CLI Login' untuk memulai lagi."
+                mutablePendingAuthUrl.value = null
+                onLog("Auth", "CLI login finished without writing a token (exit=$exitCode, recorded exit=$recordedExit, stderr: $detail)", true)
             }
             pendingLoginDataDir = null
             pendingLoginEmailHint = null
@@ -355,8 +394,9 @@ class AuthDelegate {
             } catch (_: Exception) {}
         }
 
-        // Satu-satunya jalur: teruskan kode ke stdin CLI resmi yang sedang berjalan.
-        val sent = EngineExecutor.writeToAgyStdin(trimmed)
+        // Satu-satunya jalur: teruskan kode ke stdin proses LOGIN resmi yang
+        // sedang berjalan (slot khusus, bukan slot turn agent).
+        val sent = EngineExecutor.writeToLoginStdin(trimmed)
         if (sent) {
             mutableShowGoogleSignInDialog.value = false
             mutablePendingAuthUrl.value = null
@@ -366,9 +406,19 @@ class AuthDelegate {
             return
         }
 
-        mutableAuthError.value = "Tidak ada proses login CLI yang berjalan. Mulai login dulu."
-        onLog("Auth", "No CLI login process is running to receive the code", true)
-        Toast.makeText(context, "Tidak ada proses login CLI yang berjalan. Mulai login dulu.", Toast.LENGTH_LONG).show()
+        // Proses login sudah tidak ada: beri tahu penyebab sebenarnya (bila
+        // tercatat) dan kembalikan dialog ke state awal supaya pengguna bisa
+        // mulai login lagi — bukan jalan buntu.
+        val (recordedExit, tail) = EngineExecutor.getLoginExitInfo()
+        mutableIsCliLoginRunning.value = false
+        mutablePendingAuthUrl.value = null
+        mutableAuthError.value = if (recordedExit != null) {
+            "Proses login sudah berhenti (exit=$recordedExit): ${tail.ifBlank { "tidak ada keterangan" }}. Tekan 'Start Official CLI Login' untuk memulai lagi."
+        } else {
+            "Tidak ada proses login CLI yang berjalan. Mulai login dulu."
+        }
+        onLog("Auth", "No CLI login process is running to receive the code (recorded exit=$recordedExit, stderr: ${tail.ifBlank { "-" }})", true)
+        Toast.makeText(context, mutableAuthError.value, Toast.LENGTH_LONG).show()
     }
 
     fun signOutGoogle(
