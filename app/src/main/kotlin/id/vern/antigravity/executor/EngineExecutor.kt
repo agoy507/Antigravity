@@ -2,7 +2,6 @@ package id.vern.antigravity.executor
 
 import android.content.Context
 import android.system.Os
-import id.vern.antigravity.gateway.LocalDnsProxy
 import id.vern.antigravity.install.BootstrapInstaller
 import id.vern.antigravity.oauth.OAuthManager
 import id.vern.antigravity.util.AppLogger
@@ -32,28 +31,6 @@ object EngineExecutor {
     fun invalidateEnvironment() {
         isEnvironmentHealed = false
         isGitPermissionsSet = false
-    }
-
-    /**
-     * Memastikan DNS CLI `agy` jalan di Android tanpa memodifikasi binary resmi:
-     * 1. `GODEBUG=netdns=go` memakai resolver pure-Go sehingga `localhost` terselesaikan
-     *    tanpa memanggil glibc `getaddrinfo()` (yang mencari resolv.conf/hosts di path Termux).
-     * 2. Proxy loopback lokal (`LocalDnsProxy`) menyelesaikan domain eksternal melalui
-     *    DNS native Android (`InetAddress` / Bionic `netd`).
-     */
-    private fun configureDnsAndProxyEnv(context: Context, env: MutableMap<String, String>): Int {
-        env["GODEBUG"] = "netdns=go"
-        val proxyPort = LocalDnsProxy.ensureStarted(context.filesDir)
-        if (proxyPort > 0) {
-            val proxyUrl = "http://127.0.0.1:$proxyPort"
-            env["HTTP_PROXY"] = proxyUrl
-            env["HTTPS_PROXY"] = proxyUrl
-            env["http_proxy"] = proxyUrl
-            env["https_proxy"] = proxyUrl
-            env["NO_PROXY"] = LocalDnsProxy.NO_PROXY_LIST
-            env["no_proxy"] = LocalDnsProxy.NO_PROXY_LIST
-        }
-        return proxyPort
     }
 
     suspend fun executeCommand(
@@ -156,8 +133,7 @@ object EngineExecutor {
             env["CURL_CA_BUNDLE"] = certFile.absolutePath
             env["GIT_SSL_CAINFO"] = certFile.absolutePath
             env["OPENSSL_CONF"] = File(filesDir, "usr/etc/tls/openssl.cnf").absolutePath
-            env["GODEBUG"] = "netdns=go"
-            LocalDnsProxy.ensureStarted(filesDir)
+            env["GODEBUG"] = "netdns=cgo"
             env["AGY_APPLICATION_ID"] = context.packageName
             env["APPLICATION_ID"] = context.packageName
             env["ANTIGRAVITY_APP_DATA_DIR"] = OAuthManager.activeCliDataDir(context).apply { mkdirs() }.absolutePath
@@ -384,12 +360,12 @@ object EngineExecutor {
                     env["SSL_CERT_FILE"] = certFile.absolutePath
                     env["CURL_CA_BUNDLE"] = certFile.absolutePath
                 }
-                val proxyPort = configureDnsAndProxyEnv(context, env)
+                env["GODEBUG"] = "netdns=cgo"
                 env["AGY_APPLICATION_ID"] = context.packageName
                 env["APPLICATION_ID"] = context.packageName
                 env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
 
-                if (isLogin) lastLoginLaunchInfo += " | SSH_CONNECTION=1 | GODEBUG=netdns=go | proxy=127.0.0.1:$proxyPort | cmd=${cmdList.joinToString(" ")}"
+                if (isLogin) lastLoginLaunchInfo += " | SSH_CONNECTION=1 | GODEBUG=netdns=cgo | cmd=${cmdList.joinToString(" ")}"
                 streamProcess(pb, onOutputLine, isLogin)
             } catch (e: Exception) {
                 onOutputLine("Direct engine execution failed: ${e.message}", true)
@@ -446,11 +422,11 @@ object EngineExecutor {
                     env["SSL_CERT_FILE"] = certFile.absolutePath
                     env["CURL_CA_BUNDLE"] = certFile.absolutePath
                 }
-                val proxyPort = configureDnsAndProxyEnv(context, env)
+                env["GODEBUG"] = "netdns=cgo"
                 env["AGY_APPLICATION_ID"] = context.packageName
                 env["APPLICATION_ID"] = context.packageName
                 env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
-                if (isLogin) lastLoginLaunchInfo += " | SSH_CONNECTION=1 | GODEBUG=netdns=go | proxy=127.0.0.1:$proxyPort | cmd=${cmdList.joinToString(" ")}"
+                if (isLogin) lastLoginLaunchInfo += " | SSH_CONNECTION=1 | GODEBUG=netdns=cgo | cmd=${cmdList.joinToString(" ")}"
                 streamProcess(pb, onOutputLine, isLogin)
             } catch (e: Exception) {
                 onOutputLine("Engine wrapper execution failed: ${e.message}", true)
@@ -749,6 +725,7 @@ object EngineExecutor {
         cliModelId: String? = null,
         thinkingEffort: String? = null,
         sessionToResume: String? = null,
+        allowNewSessionFallback: Boolean = true,
         workingDir: File? = null,
         onOutputLine: (String, Boolean) -> Unit
     ): Int = withContext(Dispatchers.IO) {
@@ -878,7 +855,7 @@ object EngineExecutor {
         if (opensslConf.exists()) {
             env["OPENSSL_CONF"] = opensslConf.absolutePath
         }
-        configureDnsAndProxyEnv(context, env)
+        env["GODEBUG"] = "netdns=cgo"
         env["AGY_APPLICATION_ID"] = context.packageName
         env["APPLICATION_ID"] = context.packageName
         env["ANTIGRAVITY_APP_DATA_DIR"] = OAuthManager.activeCliDataDir(context).apply { mkdirs() }.absolutePath
@@ -1175,6 +1152,12 @@ object EngineExecutor {
                     sessionResp = resumed
                     activeSessionId = resumed.optJSONObject("result")?.optString("sessionId")
                         ?.ifBlank { sessionToResume } ?: sessionToResume
+                } else {
+                    val errMsg = resumed?.optJSONObject("error")?.optString("message") ?: "no response"
+                    AppLogger.e("Engine", "ACP session/resume failed for $sessionToResume: $errMsg")
+                    if (!allowNewSessionFallback) {
+                        return@withContext -1
+                    }
                 }
             }
             if (sessionResp == null) {
@@ -1503,7 +1486,7 @@ object EngineExecutor {
         if (opensslConf.exists()) {
             env["OPENSSL_CONF"] = opensslConf.absolutePath
         }
-        configureDnsAndProxyEnv(context, env)
+        env["GODEBUG"] = "netdns=cgo"
         env["AGY_APPLICATION_ID"] = context.packageName
         env["APPLICATION_ID"] = context.packageName
         env["ANTIGRAVITY_APP_DATA_DIR"] = OAuthManager.activeCliDataDir(context).apply { mkdirs() }.absolutePath

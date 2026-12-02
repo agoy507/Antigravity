@@ -9,8 +9,8 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import id.vern.antigravity.R
-import id.vern.antigravity.gateway.LocalDnsProxy
 import id.vern.antigravity.gateway.SystemGatewayServer
+import id.vern.antigravity.oauth.OAuthManager
 import id.vern.antigravity.util.AppLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -69,10 +69,8 @@ class CoreServerService : Service() {
         gatewayServer = SystemGatewayServer(this, 45161, wakeLockHolder)
         gatewayServer?.start()
 
-        val proxyPort = LocalDnsProxy.ensureStarted(filesDir)
-
         startBackgroundDaemon()
-        AppLogger.d("Engine", "CoreServerService running on ports 45158, 45161 & DNS proxy $proxyPort")
+        AppLogger.d("Engine", "CoreServerService running on ports 45158 & 45161")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -129,11 +127,19 @@ class CoreServerService : Service() {
                     val homeDir = File(filesDir, "home").apply { mkdirs() }
                     val pb = ProcessBuilder(daemonBin.absolutePath, "start")
                     pb.directory(homeDir)
-                    pb.environment()["PATH"] = "${filesDir.absolutePath}/usr/bin:${filesDir.absolutePath}/engine/bin:/system/bin"
-                    pb.environment()["HOME"] = homeDir.absolutePath
-                    pb.environment()["PREFIX"] = "${filesDir.absolutePath}/usr"
-                    pb.environment()["AGY_APPLICATION_ID"] = packageName
-                    pb.environment()["APPLICATION_ID"] = packageName
+                    val daemonEnv = pb.environment()
+                    daemonEnv["PATH"] = "${filesDir.absolutePath}/usr/bin:${filesDir.absolutePath}/engine/bin:/system/bin"
+                    daemonEnv["HOME"] = homeDir.absolutePath
+                    daemonEnv["PREFIX"] = "${filesDir.absolutePath}/usr"
+                    daemonEnv["GODEBUG"] = "netdns=cgo"
+                    val certFile = File(filesDir, "usr/etc/tls/cert.pem")
+                    if (certFile.exists()) {
+                        daemonEnv["SSL_CERT_FILE"] = certFile.absolutePath
+                        daemonEnv["CURL_CA_BUNDLE"] = certFile.absolutePath
+                    }
+                    daemonEnv["ANTIGRAVITY_APP_DATA_DIR"] = OAuthManager.activeCliDataDir(this@CoreServerService).apply { mkdirs() }.absolutePath
+                    daemonEnv["AGY_APPLICATION_ID"] = packageName
+                    daemonEnv["APPLICATION_ID"] = packageName
                     pb.start()
                 }
             } catch (e: Exception) {
@@ -150,8 +156,16 @@ class CoreServerService : Service() {
                 val homeDir = File(filesDir, "home").apply { mkdirs() }
                 val pb = ProcessBuilder(daemonBin.absolutePath, "stop")
                 pb.directory(homeDir)
-                pb.environment()["PATH"] = "${filesDir.absolutePath}/usr/bin:${filesDir.absolutePath}/engine/bin:/system/bin"
-                pb.environment()["HOME"] = homeDir.absolutePath
+                val daemonEnv = pb.environment()
+                daemonEnv["PATH"] = "${filesDir.absolutePath}/usr/bin:${filesDir.absolutePath}/engine/bin:/system/bin"
+                daemonEnv["HOME"] = homeDir.absolutePath
+                daemonEnv["GODEBUG"] = "netdns=cgo"
+                val certFile = File(filesDir, "usr/etc/tls/cert.pem")
+                if (certFile.exists()) {
+                    daemonEnv["SSL_CERT_FILE"] = certFile.absolutePath
+                    daemonEnv["CURL_CA_BUNDLE"] = certFile.absolutePath
+                }
+                daemonEnv["ANTIGRAVITY_APP_DATA_DIR"] = OAuthManager.activeCliDataDir(this@CoreServerService).apply { mkdirs() }.absolutePath
                 val p = pb.start()
                 if (!p.waitFor(1500, TimeUnit.MILLISECONDS)) {
                     p.destroyForcibly()

@@ -61,17 +61,23 @@
     <string name="settings_env_val">Antigravity Userspace Native (Bionic ARM64)</string>
 
     <string name="google_signin_title">Masuk dengan Google</string>
-    <string name="google_signin_desc">Ketuk tombol di bawah untuk masuk dengan akun Google Anda. Browser akan terbuka, dan setelah akses disetujui, Antigravity akan terhubung secara otomatis.</string>
-    <string name="google_signin_btn">Buka Masuk Google</string>
-    <string name="google_signin_code_label">Tempel Kode Otorisasi atau Token</string>
-    <string name="google_signin_code_placeholder">Tempel kode otentikasi dari browser di sini...</string>
-    <string name="google_signin_submit">Konfirmasi Masuk</string>
+    <string name="google_signin_desc">Proses masuk dilakukan oleh Antigravity CLI resmi. Ketuk tombol di bawah untuk memulainya: CLI akan menampilkan tautan login Google — buka di browser, setujui akses, lalu tempel kode otorisasi di sini. Aplikasi ini tidak pernah membaca atau menyimpan token Anda.</string>
+    <string name="google_signin_btn">Mulai Login CLI Resmi</string>
+    <string name="google_signin_code_label">Tempel Kode Otorisasi</string>
+    <string name="google_signin_code_placeholder">Tempel kode otorisasi dari browser di sini...</string>
+    <string name="google_signin_submit">Kirim Kode ke CLI</string>
     <string name="google_signin_dismiss">Nanti</string>
     <string name="google_signin_success">Otentikasi Google berhasil dimulai!</string>
     <string name="google_signin_success_title">Masuk Berhasil</string>
     <string name="google_signin_account_connected">Akun Terhubung:</string>
-    <string name="google_signin_token_saved">Token otentikasi telah otomatis disimpan. Anda siap berinteraksi dengan AI.</string>
+    <string name="google_signin_token_saved">Login dikelola oleh Antigravity CLI resmi. Aplikasi ini tidak pernah membaca token Anda.</string>
     <string name="google_signin_waiting">Menunggu otorisasi di browser...</string>
+    <string name="google_signin_waiting_url">Menunggu tautan login dari CLI resmi...</string>
+    <string name="google_signin_open_browser">Buka di Browser</string>
+    <string name="google_signin_email_hint_label">Email akun Google (opsional, hanya tampilan)</string>
+    <string name="google_signin_email_hint_placeholder">anda@gmail.com</string>
+    <string name="google_signin_detected_email">Akun terdeteksi: %1$s</string>
+    <string name="google_signin_no_login_process">Proses login tidak berjalan. Tutup dialog ini lalu ketuk \'Mulai Login CLI Resmi\' untuk memulai lagi.</string>
 
     <string name="btn_ok">OK</string>
     <string name="btn_cancel">Batal</string>
@@ -136,18 +142,16 @@
     <string name="account_tap_to_sign_in">Belum masuk (Ketuk untuk masuk)</string>
     <string name="account_sign_in_title">Masuk ke Antigravity</string>
     <string name="account_details_header">Rincian Otentikasi</string>
-    <string name="account_token_path">Berkas Token: ~/.gemini/antigravity-oauth-token</string>
-    <string name="account_status_active">Status Sesi: OAuth 2.0 Aktif</string>
+    <string name="account_token_path">Berkas token: ~/.gemini/antigravity-cli/antigravity-oauth-token (dikelola CLI resmi — aplikasi ini tidak pernah membacanya)</string>
+    <string name="account_status_active">Status Sesi: Aktif (CLI resmi)</string>
     <string name="account_status_disconnected">Status Sesi: Terputus</string>
-    <string name="account_btn_refresh_token">Segarkan Token</string>
+    <string name="account_btn_refresh_token">Segarkan Status</string>
     <string name="account_btn_sign_out">Keluar</string>
     <string name="account_btn_sign_in">Masuk dengan Google</string>
     <string name="account_sign_out_confirm_title">Keluar Akun</string>
     <string name="account_sign_out_confirm_message">Apakah Anda yakin ingin keluar dari %1$s (%2$s)?</string>
-    <string name="account_toast_token_refreshed">Token otentikasi berhasil disegarkan</string>
+    <string name="account_toast_token_refreshed">Status login disegarkan</string>
     <string name="account_toast_signed_out">Berhasil keluar akun</string>
-    <string name="account_token_label">Token Akses</string>
-    <string name="account_token_copied">Token akses berhasil disalin ke papan klip</string>
     <string name="account_btn_models_usage">Model &amp; Penggunaan</string>
 
     <string name="chat_new_conversation">Percakapan Baru</string>

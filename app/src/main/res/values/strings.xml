@@ -77,7 +77,7 @@
     <string name="google_signin_email_hint_label">Google account email (optional, display only)</string>
     <string name="google_signin_email_hint_placeholder">you@gmail.com</string>
     <string name="google_signin_detected_email">Detected account: %1$s</string>
-    <string name="google_signin_no_login_process">Proses login tidak berjalan. Tutup dialog ini lalu tekan \'Start Official CLI Login\' untuk memulai lagi.</string>
+    <string name="google_signin_no_login_process">Login process is not running. Close this dialog and tap \'Start Official CLI Login\' to start again.</string>
 
     <string name="btn_ok">OK</string>
     <string name="btn_cancel">Cancel</string>

@@ -1835,6 +1835,7 @@ class AntigravityViewModel : ViewModel() {
                     while (autoContinue && currentTurn < maxAutoTurns && coroutineContext.isActive) {
                         currentTurn++
                         outputSb.clear()
+                        val stderrSb = StringBuilder()
                         val turnToolStepIds = LinkedHashSet<String>()
                         var turnStopReason: String? = null
                         val transcriptFileBefore = TranscriptTurnParser.findActiveTranscriptFile(context, activeCliConvId)
@@ -1892,7 +1893,7 @@ class AntigravityViewModel : ViewModel() {
                             addLog("Agent", "Autonomous turn $currentTurn started...")
                         }
 
-                        val onAgyLine: (String, Boolean) -> Unit = { line, _ ->
+                        val onAgyLine: (String, Boolean) -> Unit = { line, isError ->
                         val trimmed = line.trim()
                         val match = authUrlRegex.find(trimmed)
                         if (match != null) {
@@ -1901,7 +1902,14 @@ class AntigravityViewModel : ViewModel() {
                             authDelegate.showGoogleSignInDialog()
                         }
 
-                        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                        if (isError) {
+                            if (trimmed.isNotEmpty() && !trimmed.startsWith("Get:") && !trimmed.startsWith("#") && !trimmed.startsWith("Unpacking")) {
+                                synchronized(stderrSb) {
+                                    stderrSb.append(line).append("\n")
+                                }
+                                TerminalSessionManager.appendAgyLine(line)
+                            }
+                        } else if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
                             try {
                                 val json = org.json.JSONObject(trimmed)
                                 val event = json.optString("event")
@@ -2368,6 +2376,7 @@ class AntigravityViewModel : ViewModel() {
                                 cliModelId = cliId.ifBlank { selectedModel.value.ifBlank { null } },
                                 thinkingEffort = thinkingBudget.value,
                                 sessionToResume = sessionToResume,
+                                allowNewSessionFallback = (currentTurn == 1),
                                 workingDir = validWsDir,
                                 onOutputLine = onAgyLine
                             ).let { acpCode ->
@@ -2391,9 +2400,16 @@ class AntigravityViewModel : ViewModel() {
                         }
 
                         val outputStr = outputSb.toString()
+                        val stderrStr = synchronized(stderrSb) { stderrSb.toString() }
+                        if (exitCode != 0 && stderrStr.isNotBlank()) {
+                            addLog("Agent", "CLI stderr (exit=$exitCode): ${stderrStr.trim().takeLast(300)}")
+                        }
                         authRequired = outputStr.contains("authentication required", ignoreCase = true) ||
                                 outputStr.contains("authentication failed", ignoreCase = true) ||
-                                outputStr.contains("visit the url to log in", ignoreCase = true)
+                                outputStr.contains("visit the url to log in", ignoreCase = true) ||
+                                stderrStr.contains("authentication required", ignoreCase = true) ||
+                                stderrStr.contains("authentication failed", ignoreCase = true) ||
+                                stderrStr.contains("visit the url to log in", ignoreCase = true)
 
                         val transcriptFileAfter = TranscriptTurnParser.findActiveTranscriptFile(context, activeCliConvId)
                         val transcriptUpdated = transcriptFileAfter != null &&
