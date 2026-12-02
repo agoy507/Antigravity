@@ -577,7 +577,9 @@ object BootstrapInstaller {
             #!/system/bin/sh
             unset LD_PRELOAD
             export PREFIX="${prefix.absolutePath}"
-            export HOME="${filesDir.absolutePath}/home"
+            CLI_HOME_DIR="${'$'}(cat "${filesDir.absolutePath}/home/.gemini/active-cli-home-dir" 2>/dev/null)"
+            if [ -z "${'$'}CLI_HOME_DIR" ]; then CLI_HOME_DIR="${filesDir.absolutePath}/home"; fi
+            export HOME="${'$'}CLI_HOME_DIR"
             export TMPDIR="${filesDir.absolutePath}/tmp"
             export PATH="${prefix.absolutePath}/bin:${engine.absolutePath}/bin:${'$'}PATH"
             export LD_LIBRARY_PATH="${prefixLib.absolutePath}:/system/lib64"
@@ -589,12 +591,11 @@ object BootstrapInstaller {
             export GIT_CONFIG_NOSYSTEM=1
             export GIT_ATTR_NOSYSTEM=1
             export GIT_TERMINAL_PROMPT=0
-            # FORK (rombak 2026-12-02): direktori data CLI aktif dibaca dari pointer
-            # file yang ditulis aplikasi saat ganti akun (berisi path absolut saja,
-            # bukan token), supaya perintah `agy` di terminal memakai akun yang sama
-            # dengan aplikasi. Fallback: direktori default.
+            # FORK (rombak 2026-12-02): HOME dan direktori data CLI aktif dibaca dari
+            # pointer file yang ditulis aplikasi saat ganti akun, supaya `agy` di terminal
+            # maupun di dalam aplikasi terisolasi penuh per akun (termasuk token).
             APP_DATA_DIR="${'$'}(cat "${filesDir.absolutePath}/home/.gemini/active-cli-data-dir" 2>/dev/null)"
-            if [ -z "${'$'}APP_DATA_DIR" ]; then APP_DATA_DIR="${filesDir.absolutePath}/home/.gemini/antigravity-cli"; fi
+            if [ -z "${'$'}APP_DATA_DIR" ]; then APP_DATA_DIR="${'$'}CLI_HOME_DIR/.gemini/antigravity-cli"; fi
             export ANTIGRAVITY_APP_DATA_DIR="${'$'}APP_DATA_DIR"
             exec "${ldBin.absolutePath}" --library-path "$libraryPath" "${agyBin.absolutePath}" "${'$'}@"
         """.trimIndent() + "\n"

@@ -129,7 +129,7 @@ class CoreServerService : Service() {
                     pb.directory(homeDir)
                     val daemonEnv = pb.environment()
                     daemonEnv["PATH"] = "${filesDir.absolutePath}/usr/bin:${filesDir.absolutePath}/engine/bin:/system/bin"
-                    daemonEnv["HOME"] = homeDir.absolutePath
+                    daemonEnv["HOME"] = OAuthManager.activeCliHomeDir(this@CoreServerService).apply { mkdirs() }.absolutePath
                     daemonEnv["PREFIX"] = "${filesDir.absolutePath}/usr"
                     daemonEnv["GODEBUG"] = "netdns=cgo"
                     val certFile = File(filesDir, "usr/etc/tls/cert.pem")
@@ -158,7 +158,7 @@ class CoreServerService : Service() {
                 pb.directory(homeDir)
                 val daemonEnv = pb.environment()
                 daemonEnv["PATH"] = "${filesDir.absolutePath}/usr/bin:${filesDir.absolutePath}/engine/bin:/system/bin"
-                daemonEnv["HOME"] = homeDir.absolutePath
+                daemonEnv["HOME"] = OAuthManager.activeCliHomeDir(this@CoreServerService).apply { mkdirs() }.absolutePath
                 daemonEnv["GODEBUG"] = "netdns=cgo"
                 val certFile = File(filesDir, "usr/etc/tls/cert.pem")
                 if (certFile.exists()) {

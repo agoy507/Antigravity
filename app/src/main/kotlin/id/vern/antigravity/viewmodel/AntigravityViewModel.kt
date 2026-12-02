@@ -257,6 +257,7 @@ class AntigravityViewModel : ViewModel() {
     val userName: StateFlow<String> = authDelegate.userName
     val userPicture: StateFlow<String?> = authDelegate.userPicture
     val accounts: StateFlow<List<StoredAccount>> = authDelegate.accounts
+    val activeAccountId: StateFlow<String?> = authDelegate.activeAccountId
 
     val projectList: StateFlow<List<File>> = projectWorkspaceDelegate.projectList
     val projectSortOrder: StateFlow<ProjectSortOrder> = projectWorkspaceDelegate.projectSortOrder

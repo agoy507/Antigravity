@@ -20,18 +20,33 @@ object CoreBinaryPatcher {
     private val RESOLV_TARGET = "/etc/resolv.conf".toByteArray(Charsets.US_ASCII)
     private val RESOLV_REPL = "etc//resolv.conf".toByteArray(Charsets.US_ASCII)
 
+    // Android seccomp memblokir SYS_pidfd_open (434 / 0x1b2) yang dipanggil Go 1.23+
+    // di internal/syscall/unix.PidFDOpen saat os.checkPidfd() / exec.Cmd.Start().
+    // Ubah `mov x0, #434` (40 36 80 d2) -> `mov x0, #165` (a0 14 80 d2, SYS_getrusage)
+    // agar syscall mengembalikan -EINVAL dan Go otomatis fallback tanpa crash SIGSYS.
+    private val PIDFD_OPEN_TARGET = byteArrayOf(
+        0xe3.toByte(), 0x03.toByte(), 0x1f.toByte(), 0xaa.toByte(),
+        0xe1.toByte(), 0x03.toByte(), 0x00.toByte(), 0xaa.toByte(),
+        0x40.toByte(), 0x36.toByte(), 0x80.toByte(), 0xd2.toByte()
+    )
+    private val PIDFD_OPEN_REPL = byteArrayOf(
+        0xe3.toByte(), 0x03.toByte(), 0x1f.toByte(), 0xaa.toByte(),
+        0xe1.toByte(), 0x03.toByte(), 0x00.toByte(), 0xaa.toByte(),
+        0xa0.toByte(), 0x14.toByte(), 0x80.toByte(), 0xd2.toByte()
+    )
+
     fun isAlreadyPatched(binaryFile: File): Boolean {
         val marker = File(binaryFile.parentFile, ".${binaryFile.name}.patched")
         if (!marker.exists() || !marker.isFile) return false
         val content = try { marker.readText().trim() } catch (e: Exception) { return false }
-        val expected = "${binaryFile.length()}_${binaryFile.lastModified()}"
+        val expected = "v2_${binaryFile.length()}_${binaryFile.lastModified()}"
         return content == expected
     }
 
     private fun markAsPatched(binaryFile: File) {
         try {
             val marker = File(binaryFile.parentFile, ".${binaryFile.name}.patched")
-            val content = "${binaryFile.length()}_${binaryFile.lastModified()}"
+            val content = "v2_${binaryFile.length()}_${binaryFile.lastModified()}"
             marker.writeText(content)
         } catch (e: Exception) {}
     }
@@ -63,10 +78,12 @@ object CoreBinaryPatcher {
             try {
                 val pb = ProcessBuilder(candidatePython.absolutePath, candidateScript.absolutePath, "--allow-missing", binaryFile.absolutePath)
                 pb.environment().remove("LD_PRELOAD")
+                pb.environment()["LD_LIBRARY_PATH"] = "${File(prefix, "lib").absolutePath}:/system/lib64"
                 val proc = pb.start()
                 val code = proc.waitFor()
                 if (code == 0) {
-                    Log.i(TAG, "Successfully patched ${binaryFile.name} via Python patch pipeline")
+                    val pidfdPatched = patchInPlace(binaryFile, PIDFD_OPEN_TARGET, PIDFD_OPEN_REPL)
+                    Log.i(TAG, "Successfully patched ${binaryFile.name} via Python patch pipeline (pidfdPatched=$pidfdPatched)")
                     markAsPatched(binaryFile)
                     return true
                 }
@@ -93,10 +110,15 @@ object CoreBinaryPatcher {
                 patchedAny = true
                 Log.i(TAG, "Patched resolv.conf in ${binaryFile.name}")
             }
-            success = patchedAny
-            if (success) {
-                markAsPatched(binaryFile)
+            if (patchInPlace(binaryFile, PIDFD_OPEN_TARGET, PIDFD_OPEN_REPL)) {
+                patchedAny = true
+                Log.i(TAG, "Patched SYS_pidfd_open -> SYS_getrusage in ${binaryFile.name}")
             }
+            success = true
+            if (patchedAny) {
+                Log.i(TAG, "Completed direct binary patches on ${binaryFile.name}")
+            }
+            markAsPatched(binaryFile)
         } catch (e: Exception) {
             Log.e(TAG, "Direct binary patching failed for ${binaryFile.name}: ${e.message}", e)
         }

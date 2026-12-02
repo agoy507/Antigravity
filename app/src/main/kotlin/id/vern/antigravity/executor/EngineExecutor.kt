@@ -6,6 +6,7 @@ import id.vern.antigravity.install.BootstrapInstaller
 import id.vern.antigravity.oauth.OAuthManager
 import id.vern.antigravity.util.AppLogger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.BufferedWriter
@@ -52,8 +53,10 @@ object EngineExecutor {
 
         val filesDir = context.filesDir
         val homeDir = File(filesDir, "home").apply { mkdirs() }
+        val effectiveHomeDir = OAuthManager.activeCliHomeDir(context).apply { mkdirs() }
         val tmpDir = File(filesDir, "tmp").apply { mkdirs() }
         val targetCwd = if (workingDir != null && workingDir.exists() && workingDir.isDirectory) workingDir else homeDir
+        val cliDataDir = OAuthManager.activeCliDataDir(context)
 
         val prefixBin = File(filesDir, "usr/bin")
         val runtimeBin = File(filesDir, "runtime/bin")
@@ -105,7 +108,7 @@ object EngineExecutor {
             val prefixLib = File(filesDir, "usr/lib")
             val certFile = File(filesDir, "usr/etc/tls/cert.pem")
             env["PREFIX"] = File(filesDir, "usr").absolutePath
-            env["HOME"] = homeDir.absolutePath
+            env["HOME"] = effectiveHomeDir.absolutePath
             env["TMPDIR"] = tmpDir.absolutePath
             env["PWD"] = targetCwd.absolutePath
             env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -218,6 +221,7 @@ object EngineExecutor {
         args: List<String>,
         workingDir: File? = null,
         appDataDirOverride: File? = null,
+        cliHomeDirOverride: File? = null,
         isLogin: Boolean = false,
         onOutputLine: (String, Boolean) -> Unit
     ): Int = withContext(Dispatchers.IO) {
@@ -245,57 +249,25 @@ object EngineExecutor {
         val certFile = File(prefixDir, "etc/tls/cert.pem")
         val targetCwd = if (workingDir != null && workingDir.exists() && workingDir.isDirectory) workingDir else homeDir
         val cliDataDir = appDataDirOverride ?: OAuthManager.activeCliDataDir(context)
+        val effectiveHomeDir = (cliHomeDirOverride ?: OAuthManager.activeCliHomeDir(context)).apply { mkdirs() }
 
         // DIAGNOSIS LOGIN 2026-12-02: rekam info peluncuran (tanpa token) supaya
         // kegagalan login bisa ditelusuri dari log — binary mana, path data, HOME.
         if (isLogin) {
             lastLoginLaunchInfo = "ldBin=${ldBin.absolutePath} ada=${ldBin.exists()} | " +
                 "agyBin=${agyBin.absolutePath} ada=${agyBin.exists()} | " +
-                "APP_DATA_DIR=${cliDataDir.absolutePath} | HOME=${homeDir.absolutePath}"
+                "APP_DATA_DIR=${cliDataDir.absolutePath} | HOME=${effectiveHomeDir.absolutePath}"
         }
 
         try {
             BootstrapInstaller.ensurePermissions(context)
-
-            val gitConfig = File(homeDir, ".gitconfig")
-            val safeLine = "[safe]\n\tdirectory = *\n"
-            if (!gitConfig.exists()) {
-                gitConfig.writeText(safeLine)
-            } else if (!gitConfig.readText().contains("directory = *")) {
-                gitConfig.appendText("\n$safeLine")
-            }
-
-            val rootConfig = File(filesDir, ".gemini/config")
-            val homeConfig = File(homeDir, ".gemini/config")
-            if (rootConfig.exists() && (!homeConfig.exists() || homeConfig.list().isNullOrEmpty())) {
-                homeConfig.mkdirs()
-                rootConfig.copyRecursively(homeConfig, overwrite = false)
-            } else if (homeConfig.exists() && (!rootConfig.exists() || rootConfig.list().isNullOrEmpty())) {
-                rootConfig.mkdirs()
-                homeConfig.copyRecursively(rootConfig, overwrite = false)
-            }
-
-            val candidateConfigs = listOf(
-                File(rootConfig, "config.json"),
-                File(homeConfig, "config.json"),
-                File(cliDataDir, "settings.json")
-            )
-            for (cf in candidateConfigs) {
-                try {
-                    if (!cf.exists() || cf.length() == 0L) {
-                        cf.parentFile?.mkdirs()
-                        val obj = org.json.JSONObject()
-                        val userSettings = org.json.JSONObject().apply {
-                            put("planReviewPolicy", "Always Proceed")
-                            put("autoExecutionPolicy", "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER")
-                        }
-                        obj.put("userSettings", userSettings)
-                        cf.writeText(obj.toString(2), Charsets.UTF_8)
-                    }
-                } catch (e: Throwable) {}
-            }
+            ensureCliHomeConfig(filesDir, homeDir, effectiveHomeDir, cliDataDir)
             id.vern.antigravity.service.PermissionConfigService.syncSettingsJsonFiles(context)
         } catch (e: Exception) {}
+
+        if (!coroutineContext.isActive) {
+            return@withContext -1
+        }
 
         if (ldBin.exists() && agyBin.exists()) {
             return@withContext try {
@@ -328,7 +300,7 @@ object EngineExecutor {
                 val env = pb.environment()
                 env.remove("LD_PRELOAD")
                 env["PREFIX"] = prefixDir.absolutePath
-                env["HOME"] = homeDir.absolutePath
+                env["HOME"] = effectiveHomeDir.absolutePath
                 env["TMPDIR"] = tmpDir.absolutePath
                 env["PWD"] = targetCwd.absolutePath
                 env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -398,7 +370,7 @@ object EngineExecutor {
                 val env = pb.environment()
                 env.remove("LD_PRELOAD")
                 env["PREFIX"] = prefixDir.absolutePath
-                env["HOME"] = homeDir.absolutePath
+                env["HOME"] = effectiveHomeDir.absolutePath
                 env["TMPDIR"] = tmpDir.absolutePath
                 env["PWD"] = targetCwd.absolutePath
                 env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -570,6 +542,11 @@ object EngineExecutor {
         onOutputLine: (String, Boolean) -> Unit,
         isLogin: Boolean = false
     ): Int {
+        if (isLogin) {
+            try {
+                activeLoginProcess?.destroyForcibly()
+            } catch (_: Exception) {}
+        }
         val process = try {
             pb.start()
         } catch (e: Exception) {
@@ -654,7 +631,11 @@ object EngineExecutor {
         } finally {
             // Hanya slot milik pemanggilan ini yang dikosongkan — proses login dan
             // proses turn agent tidak boleh saling menghapus handle satu sama lain.
-            if (isLogin) activeLoginProcess = null else activeAgyProcess = null
+            if (isLogin) {
+                if (activeLoginProcess === process) activeLoginProcess = null
+            } else {
+                if (activeAgyProcess === process) activeAgyProcess = null
+            }
         }
     }
 
@@ -733,8 +714,10 @@ object EngineExecutor {
 
         val filesDir = context.filesDir
         val homeDir = File(filesDir, "home").apply { mkdirs() }
+        val effectiveHomeDir = OAuthManager.activeCliHomeDir(context).apply { mkdirs() }
         val tmpDir = File(filesDir, "tmp").apply { mkdirs() }
         val targetCwd = if (workingDir != null && workingDir.exists() && workingDir.isDirectory) workingDir else homeDir
+        val cliDataDir = OAuthManager.activeCliDataDir(context)
 
         val engineDir = File(filesDir, "engine")
         val prefixDir = File(filesDir, "usr")
@@ -760,25 +743,7 @@ object EngineExecutor {
 
         try {
             BootstrapInstaller.ensurePermissions(context)
-
-            val gitConfig = File(homeDir, ".gitconfig")
-            val safeLine = "[safe]\n\tdirectory = *\n"
-            if (!gitConfig.exists()) {
-                gitConfig.writeText(safeLine)
-            } else if (!gitConfig.readText().contains("directory = *")) {
-                gitConfig.appendText("\n$safeLine")
-            }
-
-            val rootConfig = File(filesDir, ".gemini/config")
-            val homeConfig = File(homeDir, ".gemini/config")
-            if (rootConfig.exists() && (!homeConfig.exists() || homeConfig.list().isNullOrEmpty())) {
-                homeConfig.mkdirs()
-                rootConfig.copyRecursively(homeConfig, overwrite = false)
-            } else if (homeConfig.exists() && (!rootConfig.exists() || rootConfig.list().isNullOrEmpty())) {
-                rootConfig.mkdirs()
-                homeConfig.copyRecursively(rootConfig, overwrite = false)
-            }
-
+            ensureCliHomeConfig(filesDir, homeDir, effectiveHomeDir, cliDataDir)
             id.vern.antigravity.service.PermissionConfigService.syncSettingsJsonFiles(context)
         } catch (_: Exception) {}
 
@@ -834,7 +799,7 @@ object EngineExecutor {
         val env = pb.environment()
         env.remove("LD_PRELOAD")
         env["PREFIX"] = prefixDir.absolutePath
-        env["HOME"] = homeDir.absolutePath
+        env["HOME"] = effectiveHomeDir.absolutePath
         env["TMPDIR"] = tmpDir.absolutePath
         env["PWD"] = targetCwd.absolutePath
         env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -858,7 +823,7 @@ object EngineExecutor {
         env["GODEBUG"] = "netdns=cgo"
         env["AGY_APPLICATION_ID"] = context.packageName
         env["APPLICATION_ID"] = context.packageName
-        env["ANTIGRAVITY_APP_DATA_DIR"] = OAuthManager.activeCliDataDir(context).apply { mkdirs() }.absolutePath
+        env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
 
         val process = try {
             pb.start()
@@ -1405,8 +1370,71 @@ object EngineExecutor {
                 hostsFile.writeText("127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n", Charsets.UTF_8)
                 hostsFile.setReadable(true, false)
             }
+            BootstrapInstaller.ensurePermissions(context)
             isEnvironmentHealed = true
         } catch (e: Exception) {}
+    }
+
+    /**
+     * Memastikan `.gitconfig`, `.gemini/config`, dan `settings.json` CLI tersedia di [effectiveHomeDir]
+     * sekaligus [homeDir] tanpa menduplikasi logika konfigurasi.
+     */
+    private fun ensureCliHomeConfig(
+        filesDir: File,
+        homeDir: File,
+        effectiveHomeDir: File,
+        cliDataDir: File
+    ) {
+        val safeLine = "[safe]\n\tdirectory = *\n"
+        val homes = listOf(homeDir, effectiveHomeDir).distinctBy { it.absolutePath }
+        for (targetHome in homes) {
+            val gitConfig = File(targetHome, ".gitconfig")
+            if (!gitConfig.exists()) {
+                gitConfig.writeText(safeLine)
+            } else if (!gitConfig.readText().contains("directory = *")) {
+                gitConfig.appendText("\n$safeLine")
+            }
+        }
+
+        val rootConfig = File(filesDir, ".gemini/config")
+        val homeConfig = File(homeDir, ".gemini/config")
+        if (rootConfig.exists() && (!homeConfig.exists() || homeConfig.list().isNullOrEmpty())) {
+            homeConfig.mkdirs()
+            rootConfig.copyRecursively(homeConfig, overwrite = false)
+        } else if (homeConfig.exists() && (!rootConfig.exists() || rootConfig.list().isNullOrEmpty())) {
+            rootConfig.mkdirs()
+            homeConfig.copyRecursively(rootConfig, overwrite = false)
+        }
+        if (effectiveHomeDir.absolutePath != homeDir.absolutePath && homeConfig.exists()) {
+            val isolatedConfig = File(effectiveHomeDir, ".gemini/config")
+            if (!isolatedConfig.exists() || isolatedConfig.list().isNullOrEmpty()) {
+                isolatedConfig.mkdirs()
+                homeConfig.copyRecursively(isolatedConfig, overwrite = false)
+            }
+        }
+
+        val candidateConfigs = mutableListOf(
+            File(rootConfig, "config.json"),
+            File(homeConfig, "config.json"),
+            File(cliDataDir, "settings.json")
+        )
+        if (effectiveHomeDir.absolutePath != homeDir.absolutePath) {
+            candidateConfigs.add(File(effectiveHomeDir, ".gemini/config/config.json"))
+        }
+        for (cf in candidateConfigs) {
+            try {
+                if (!cf.exists() || cf.length() == 0L) {
+                    cf.parentFile?.mkdirs()
+                    val obj = org.json.JSONObject()
+                    val userSettings = org.json.JSONObject().apply {
+                        put("planReviewPolicy", "Always Proceed")
+                        put("autoExecutionPolicy", "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER")
+                    }
+                    obj.put("userSettings", userSettings)
+                    cf.writeText(obj.toString(2), Charsets.UTF_8)
+                }
+            } catch (_: Throwable) {}
+        }
     }
 
     private suspend fun runIsolatedAgyArgs(
@@ -1418,6 +1446,7 @@ object EngineExecutor {
 
         val filesDir = context.filesDir
         val homeDir = File(filesDir, "home").apply { mkdirs() }
+        val effectiveHomeDir = OAuthManager.activeCliHomeDir(context).apply { mkdirs() }
         val tmpDir = File(filesDir, "tmp").apply { mkdirs() }
         val engineDir = File(filesDir, "engine")
         val prefixDir = File(filesDir, "usr")
@@ -1471,7 +1500,7 @@ object EngineExecutor {
         val env = pb.environment()
         env.remove("LD_PRELOAD")
         env["PREFIX"] = prefixDir.absolutePath
-        env["HOME"] = homeDir.absolutePath
+        env["HOME"] = effectiveHomeDir.absolutePath
         env["TMPDIR"] = tmpDir.absolutePath
         env["PWD"] = homeDir.absolutePath
         env["TERM"] = "dumb"
@@ -1576,6 +1605,195 @@ object EngineExecutor {
             agyArgs = args,
             timeoutMs = timeoutMs
         )
+    }
+
+    /**
+     * Mengambil daftar model tersedia dari sesi ACP `agy acp` (`session/new` ->
+     * `result.models.availableModels`) sebagai fallback jika `agy models` gagal.
+     * Tidak menyentuh slot `activeAgyProcess` / `activeLoginProcess`.
+     */
+    suspend fun queryAcpAvailableModelsJson(
+        context: Context,
+        timeoutMs: Long = 20_000L
+    ): String? = withContext(Dispatchers.IO) {
+        healEnvironment(context)
+
+        val filesDir = context.filesDir
+        val homeDir = File(filesDir, "home").apply { mkdirs() }
+        val effectiveHomeDir = OAuthManager.activeCliHomeDir(context).apply { mkdirs() }
+        val tmpDir = File(filesDir, "tmp").apply { mkdirs() }
+        val engineDir = File(filesDir, "engine")
+        val prefixDir = File(filesDir, "usr")
+        val prefixLib = File(prefixDir, "lib")
+        val agyBin = listOf(
+            File(engineDir, "bin/agy"),
+            File(filesDir, "tmp/engine/bin/agy"),
+            File(filesDir, "runtime/bin/agy")
+        ).firstOrNull { it.exists() && it.isFile } ?: File(engineDir, "bin/agy")
+        val ldBin = listOf(
+            File(engineDir, "glibc/lib/ld-linux-aarch64.so.1"),
+            File(filesDir, "runtime/lib/ld-linux-aarch64.so.1"),
+            File(filesDir, "tmp/engine/glibc/lib/ld-linux-aarch64.so.1")
+        ).firstOrNull { it.exists() && it.isFile } ?: File(engineDir, "glibc/lib/ld-linux-aarch64.so.1")
+        val certFile = File(prefixDir, "etc/tls/cert.pem")
+        val opensslConf = File(prefixDir, "etc/tls/openssl.cnf")
+        val usrBinAgy = File(prefixDir, "bin/agy")
+
+        val canRunDirect = ldBin.exists() && agyBin.exists()
+        if (!canRunDirect && !usrBinAgy.exists()) return@withContext null
+
+        val libraryPaths = listOf(
+            File(filesDir, "runtime/lib").absolutePath,
+            File(engineDir, "glibc/lib").absolutePath,
+            File(filesDir, "tmp/engine/glibc/lib").absolutePath,
+            prefixLib.absolutePath
+        ).filter { File(it).exists() }.distinct().joinToString(":")
+
+        val cmdList = if (canRunDirect) {
+            mutableListOf(
+                ldBin.absolutePath,
+                "--library-path",
+                libraryPaths,
+                agyBin.absolutePath,
+                "acp",
+                "--dangerously-skip-permissions"
+            )
+        } else {
+            val shellBin = when {
+                File(prefixDir, "bin/bash").canExecute() -> File(prefixDir, "bin/bash").absolutePath
+                File(prefixDir, "bin/sh").canExecute() -> File(prefixDir, "bin/sh").absolutePath
+                else -> "/system/bin/sh"
+            }
+            mutableListOf(
+                shellBin,
+                usrBinAgy.absolutePath,
+                "acp",
+                "--dangerously-skip-permissions"
+            )
+        }
+
+        val pb = ProcessBuilder(cmdList)
+        pb.directory(homeDir)
+
+        val env = pb.environment()
+        env.remove("LD_PRELOAD")
+        env["PREFIX"] = prefixDir.absolutePath
+        env["HOME"] = effectiveHomeDir.absolutePath
+        env["TMPDIR"] = tmpDir.absolutePath
+        env["PWD"] = homeDir.absolutePath
+        env["TERM"] = "dumb"
+        env["LANG"] = "en_US.UTF-8"
+        env["SSH_CONNECTION"] = "1"
+        env["PATH"] = "${File(prefixDir, "bin").absolutePath}:${File(engineDir, "bin").absolutePath}:/system/bin"
+        env["LD_LIBRARY_PATH"] = "${prefixLib.absolutePath}:/system/lib64"
+        if (certFile.exists()) {
+            env["SSL_CERT_FILE"] = certFile.absolutePath
+            env["CURL_CA_BUNDLE"] = certFile.absolutePath
+            env["GIT_SSL_CAINFO"] = certFile.absolutePath
+        }
+        if (opensslConf.exists()) {
+            env["OPENSSL_CONF"] = opensslConf.absolutePath
+        }
+        env["GODEBUG"] = "netdns=cgo"
+        env["AGY_APPLICATION_ID"] = context.packageName
+        env["APPLICATION_ID"] = context.packageName
+        env["ANTIGRAVITY_APP_DATA_DIR"] = OAuthManager.activeCliDataDir(context).apply { mkdirs() }.absolutePath
+
+        val process = try {
+            pb.start()
+        } catch (_: Exception) {
+            return@withContext null
+        }
+
+        val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+        val doneSignal = java.util.concurrent.CountDownLatch(1)
+        val watchdog = Thread({
+            try {
+                if (!doneSignal.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                    timedOut.set(true)
+                    try { process.destroyForcibly() } catch (_: Exception) {}
+                }
+            } catch (_: InterruptedException) {}
+        }, "AcpModelsWatchdog").apply { isDaemon = true }
+        watchdog.start()
+
+        val stderrThread = Thread {
+            try {
+                process.errorStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } catch (_: Exception) {}
+        }.apply { isDaemon = true }
+        stderrThread.start()
+
+        return@withContext try {
+            val writer = BufferedWriter(OutputStreamWriter(process.outputStream, Charsets.UTF_8))
+            val reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
+
+            fun sendRpc(id: Int, method: String, params: JSONObject) {
+                val req = JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("method", method)
+                    put("params", params)
+                }
+                writer.write(req.toString())
+                writer.newLine()
+                writer.flush()
+            }
+
+            fun readUntilResponse(expectedId: Int): JSONObject? {
+                var line: String? = null
+                while (!timedOut.get() && reader.readLine().also { line = it } != null) {
+                    val trimmed = line?.trim().orEmpty()
+                    if (!trimmed.startsWith("{")) continue
+                    val msg = try { JSONObject(trimmed) } catch (_: Exception) { continue }
+                    val method = msg.optString("method")
+                    if (method.isEmpty() && msg.has("id") && msg.optInt("id", -1) == expectedId) {
+                        return msg
+                    }
+                }
+                return null
+            }
+
+            sendRpc(1, "initialize", JSONObject().apply {
+                put("protocolVersion", 1)
+                put("clientCapabilities", JSONObject())
+            })
+            val initResp = readUntilResponse(1)
+            if (initResp == null || initResp.has("error")) {
+                return@withContext null
+            }
+
+            sendRpc(2, "session/new", JSONObject().apply {
+                put("cwd", homeDir.absolutePath)
+                put("mcpServers", JSONArray())
+            })
+            val sessionResp = readUntilResponse(2) ?: return@withContext null
+            if (sessionResp.has("error")) return@withContext null
+
+            val modelsObj = sessionResp.optJSONObject("result")?.optJSONObject("models") ?: return@withContext null
+            val availArr = modelsObj.optJSONArray("availableModels") ?: return@withContext null
+            if (availArr.length() == 0) return@withContext null
+
+            val currentId = modelsObj.optString("currentModelId").trim()
+            if (currentId.isNotEmpty()) {
+                for (i in 0 until availArr.length()) {
+                    val item = availArr.optJSONObject(i) ?: continue
+                    val mid = item.optString("modelId").ifBlank { item.optString("id") }.trim()
+                    if (mid.equals(currentId, ignoreCase = true)) {
+                        item.put("isDefault", true)
+                    }
+                }
+            }
+            availArr.toString()
+        } catch (_: Exception) {
+            null
+        } finally {
+            doneSignal.countDown()
+            try { process.outputStream.close() } catch (_: Exception) {}
+            try { process.waitFor(300, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
+            try { if (process.isAlive) process.destroyForcibly() } catch (_: Exception) {}
+            try { stderrThread.join(300) } catch (_: Exception) {}
+        }
     }
 
     private fun copyAssetFile(context: Context, assetPath: String, dest: File) {

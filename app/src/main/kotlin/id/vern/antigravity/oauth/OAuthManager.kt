@@ -38,6 +38,7 @@ object OAuthManager {
     const val TOKEN_FILE_NAME = CLI_TOKEN_FILE_NAME
     const val DEFAULT_CLI_DATA_DIR_NAME = "antigravity-cli"
     const val ACTIVE_DATA_DIR_POINTER_NAME = "active-cli-data-dir"
+    const val ACTIVE_HOME_DIR_POINTER_NAME = "active-cli-home-dir"
 
     @Volatile
     private var cachedHasToken: Boolean? = null
@@ -52,10 +53,29 @@ object OAuthManager {
     fun defaultCliDataDir(context: Context): File =
         File(homeDir(context), "$TOKEN_DIR/$DEFAULT_CLI_DATA_DIR_NAME")
 
-    fun cliDataDir(context: Context, dataDirName: String): File {
+    /**
+     * Direktori HOME efektif untuk menjalankan `agy` pada akun tertentu.
+     * `agy` menyimpan token selalu relatif ke `$HOME/.gemini/antigravity-cli`,
+     * sehingga akun selain default diisolasi ke `home/.accounts/<dataDirName>`.
+     */
+    fun cliHomeDirForDataDir(context: Context, dataDirName: String): File {
         val safe = dataDirName.takeIf { it.isNotBlank() } ?: DEFAULT_CLI_DATA_DIR_NAME
-        return File(homeDir(context), "$TOKEN_DIR/$safe")
+        return if (safe == DEFAULT_CLI_DATA_DIR_NAME) {
+            homeDir(context)
+        } else {
+            File(homeDir(context), ".accounts/$safe")
+        }
     }
+
+    /** Direktori HOME efektif untuk akun yang sedang aktif. */
+    fun activeCliHomeDir(context: Context): File {
+        val name = AccountManager.getActiveAccountDataDir(context)
+            ?: DEFAULT_CLI_DATA_DIR_NAME
+        return cliHomeDirForDataDir(context, name)
+    }
+
+    fun cliDataDir(context: Context, dataDirName: String): File =
+        File(cliHomeDirForDataDir(context, dataDirName), "$TOKEN_DIR/$DEFAULT_CLI_DATA_DIR_NAME")
 
     /** Direktori data CLI untuk akun yang sedang aktif (direktori default bila belum ada akun). */
     fun activeCliDataDir(context: Context): File {
@@ -128,6 +148,9 @@ object OAuthManager {
     fun activeDataDirPointerFile(context: Context): File =
         File(homeDir(context), "$TOKEN_DIR/$ACTIVE_DATA_DIR_POINTER_NAME")
 
+    fun activeHomeDirPointerFile(context: Context): File =
+        File(homeDir(context), "$TOKEN_DIR/$ACTIVE_HOME_DIR_POINTER_NAME")
+
     fun syncActiveDataDirPointer(context: Context) {
         try {
             val dir = activeCliDataDir(context)
@@ -137,6 +160,14 @@ object OAuthManager {
             if (!pointer.isFile || pointer.readText(Charsets.UTF_8) != content) {
                 pointer.writeText(content, Charsets.UTF_8)
                 pointer.setReadable(true, false)
+            }
+            val cliHome = activeCliHomeDir(context)
+            cliHome.mkdirs()
+            val homePointer = activeHomeDirPointerFile(context)
+            val homeContent = cliHome.absolutePath
+            if (!homePointer.isFile || homePointer.readText(Charsets.UTF_8) != homeContent) {
+                homePointer.writeText(homeContent, Charsets.UTF_8)
+                homePointer.setReadable(true, false)
             }
         } catch (e: Exception) {}
     }

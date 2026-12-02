@@ -74,7 +74,11 @@ fun GoogleSignInDialog(
     onLaunchSignIn: (String?) -> Unit,
     onConfirmCode: ((String) -> Unit)? = null
 ) {
-    val isLoggedIn = userEmail != null
+    val isLoggedIn = userEmail != null &&
+        !isAuthenticating &&
+        !isCliLoginRunning &&
+        pendingAuthUrl.isNullOrBlank() &&
+        authError.isNullOrBlank()
     val context = LocalContext.current
     var emailHint by remember { mutableStateOf("") }
     var authCode by remember { mutableStateOf("") }

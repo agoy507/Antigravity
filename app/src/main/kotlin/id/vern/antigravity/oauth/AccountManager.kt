@@ -162,14 +162,19 @@ object AccountManager {
         makeActive: Boolean = true
     ): StoredAccount = synchronized(lock) {
         val current = getAccounts(context).toMutableList()
-        // Cocokkan berdasarkan email; bila ada placeholder tanpa email (login lama yang
-        // emailnya belum diketahui), isi placeholder itu dengan akun yang baru login.
-        val index = current.indexOfFirst { it.email.equals(email, ignoreCase = true) }
+        // Cocokkan berdasarkan dataDir terlebih dahulu agar akun berbeda (walau tanpa
+        // alamat email asli) tidak pernah menimpa akun lain. Fallback ke email asli atau
+        // placeholder untuk direktori default.
+        val index = current.indexOfFirst { it.dataDir == dataDir }
             .takeIf { it >= 0 }
-            ?: if (email.isNotBlank()) {
-                current.indexOfFirst { it.id == PLACEHOLDER_ACCOUNT_ID && it.email.isBlank() }
-            } else {
+            ?: if (email.contains("@")) {
+                current.indexOfFirst { it.email.equals(email, ignoreCase = true) }
+                    .takeIf { it >= 0 }
+                    ?: current.indexOfFirst { it.id == PLACEHOLDER_ACCOUNT_ID && !it.email.contains("@") }
+            } else if (dataDir == OAuthManager.DEFAULT_CLI_DATA_DIR_NAME) {
                 current.indexOfFirst { it.id == PLACEHOLDER_ACCOUNT_ID }
+            } else {
+                -1
             }
         val now = System.currentTimeMillis()
         val existingTier = if (index >= 0) current[index].tier else "FREE"
@@ -182,7 +187,7 @@ object AccountManager {
         } else {
             dataDir
         }
-        val finalId = email.ifBlank { if (index >= 0) current[index].id else PLACEHOLDER_ACCOUNT_ID }
+        val finalId = if (email.contains("@")) email else if (index >= 0) current[index].id else dataDir
 
         val stored = StoredAccount(
             id = finalId,

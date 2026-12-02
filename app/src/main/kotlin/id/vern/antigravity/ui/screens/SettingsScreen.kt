@@ -3528,6 +3528,7 @@ fun AccountSettingsPage(
     val userName by viewModel.userName.collectAsStateWithLifecycle()
     val userPicture by viewModel.userPicture.collectAsStateWithLifecycle()
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
+    val activeAccountId by viewModel.activeAccountId.collectAsStateWithLifecycle()
     val codeAssistTier by viewModel.codeAssistTier.collectAsStateWithLifecycle()
     val scrollState = rememberScrollState()
 
@@ -3745,8 +3746,11 @@ fun AccountSettingsPage(
                 )
                 Spacer(modifier = Modifier.height(12.dp))
 
-                val otherAccounts = remember(accounts, userEmail) {
-                    accounts.filter { !it.email.equals(userEmail, ignoreCase = true) }
+                val otherAccounts = remember(accounts, activeAccountId, userEmail) {
+                    accounts.filter { acc ->
+                        if (!activeAccountId.isNullOrBlank()) acc.id != activeAccountId
+                        else !acc.email.equals(userEmail, ignoreCase = true)
+                    }
                 }
 
                 SettingsCard {
@@ -3767,7 +3771,7 @@ fun AccountSettingsPage(
                                             viewModel.switchAccount(context, acc.id)
                                             Toast.makeText(
                                                 context,
-                                                context.getString(R.string.account_switched_toast, acc.email),
+                                                context.getString(R.string.account_switched_toast, acc.email.ifBlank { acc.dataDir }),
                                                 Toast.LENGTH_SHORT
                                             ).show()
                                         }

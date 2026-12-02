@@ -139,7 +139,6 @@ import androidx.compose.ui.unit.sp
 import id.vern.antigravity.R
 import id.vern.antigravity.ui.components.ChatBubble
 import id.vern.antigravity.ui.components.ChatInputBar
-import id.vern.antigravity.ui.components.GoogleSignInDialog
 import id.vern.antigravity.ui.components.ModelSelectorDialog
 import id.vern.antigravity.ui.theme.AntigravityBlue
 import id.vern.antigravity.ui.theme.AntigravityGreen
@@ -181,12 +180,6 @@ fun ChatScreen(
     val userEmail by viewModel.userEmail.collectAsStateWithLifecycle()
     val userName by viewModel.userName.collectAsStateWithLifecycle()
     val userPicture by viewModel.userPicture.collectAsStateWithLifecycle()
-    val isAuthenticating by viewModel.isAuthenticating.collectAsStateWithLifecycle()
-    val authError by viewModel.authError.collectAsStateWithLifecycle()
-    val showAuthDialog by viewModel.showGoogleSignInDialog.collectAsStateWithLifecycle()
-    val pendingAuthUrl by viewModel.pendingAuthUrl.collectAsStateWithLifecycle()
-    val cliDetectedEmail by viewModel.cliDetectedEmail.collectAsStateWithLifecycle()
-    val isCliLoginRunning by viewModel.isCliLoginRunning.collectAsStateWithLifecycle()
     val showModelSelector by viewModel.showModelSelector.collectAsStateWithLifecycle()
     val isPinned by viewModel.isConversationPinned.collectAsStateWithLifecycle()
     val userQuotaSummary by viewModel.userQuotaSummary.collectAsStateWithLifecycle()
@@ -1885,22 +1878,6 @@ fun ChatScreen(
                 viewModel.setModel(context, model, thinking, cliId)
             },
             onDismissRequest = { viewModel.dismissModelSelector() }
-        )
-    }
-
-    if (showAuthDialog) {
-        GoogleSignInDialog(
-            userEmail = userEmail,
-            userName = userName,
-            userPicture = userPicture,
-            isAuthenticating = isAuthenticating,
-            authError = authError,
-            pendingAuthUrl = pendingAuthUrl,
-            cliDetectedEmail = cliDetectedEmail,
-            isCliLoginRunning = isCliLoginRunning,
-            onDismissRequest = { viewModel.dismissGoogleSignInDialog() },
-            onLaunchSignIn = { emailHint -> viewModel.startGoogleSignIn(context, emailHint) },
-            onConfirmCode = { code -> viewModel.exchangeManualAuthCode(context, code) }
         )
     }
 

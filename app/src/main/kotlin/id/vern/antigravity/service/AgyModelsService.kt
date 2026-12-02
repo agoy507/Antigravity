@@ -190,7 +190,7 @@ object AgyModelsService {
                 }
                 Log.w(TAG, "JSON model query returned no parseable models: ${json.stdout.take(300)}")
             } else {
-                Log.w(TAG, "JSON model query exited ${json.exitCode}: ${json.stderrTail}")
+                Log.w(TAG, "JSON model query exited ${json.exitCode}: ${json.stderrTail.ifBlank { json.stdout.take(200) }}")
             }
 
             val isTimedOut = json.exitCode == -2 || json.stderrTail.contains("timed out", ignoreCase = true)
@@ -210,11 +210,25 @@ object AgyModelsService {
                 }
                 Log.w(TAG, "Unparseable `agy models` output: ${text.stdout.take(300)}")
             } else if (!isTimedOut) {
-                Log.w(TAG, "Text model query exited ${text.exitCode}: ${text.stderrTail}")
+                Log.w(TAG, "Text model query exited ${text.exitCode}: ${text.stderrTail.ifBlank { text.stdout.take(200) }}")
+            }
+
+            val acpJson = EngineExecutor.queryAcpAvailableModelsJson(context)
+            if (!acpJson.isNullOrBlank()) {
+                val fromAcp = parseModelsJson(acpJson).filter { isRealAiModel(it.cliId, it.displayName) }
+                if (fromAcp.isNotEmpty()) {
+                    Log.i(TAG, "Loaded ${fromAcp.size} models from ACP session/new")
+                    val res = CliModelsResult(models = fromAcp)
+                    cachedModelsResult = res
+                    lastQueryTimeMs = System.currentTimeMillis()
+                    return@withContext res
+                }
             }
 
             Log.w(TAG, "Could not load model list from the Antigravity CLI")
             val detail = json.stderrTail.ifBlank { text.stderrTail }
+                .ifBlank { json.stdout.take(150) }
+                .ifBlank { text.stdout.take(150) }
             val failResult = CliModelsResult(error = "cli-query-failed", detail = detail.ifBlank { null })
 
             if (!force) {

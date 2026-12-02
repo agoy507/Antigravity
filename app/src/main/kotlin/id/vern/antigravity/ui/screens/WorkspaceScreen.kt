@@ -93,6 +93,7 @@ import id.vern.antigravity.ui.components.AgentDetailsPanelContent
 import id.vern.antigravity.ui.components.CodeEditor
 import id.vern.antigravity.ui.components.DiffViewer
 import id.vern.antigravity.ui.components.FileTree
+import id.vern.antigravity.ui.components.GoogleSignInDialog
 import id.vern.antigravity.ui.components.ModelSelectorDialog
 import id.vern.antigravity.ui.components.TerminalView
 import id.vern.antigravity.util.ExternalFileOpener
@@ -123,6 +124,15 @@ fun WorkspaceScreen(
     val codeAssistTier by viewModel.codeAssistTier.collectAsStateWithLifecycle()
     val cliModels by viewModel.cliModels.collectAsStateWithLifecycle()
     val quotaErrorMessage by viewModel.quotaErrorMessage.collectAsStateWithLifecycle()
+    val userEmail by viewModel.userEmail.collectAsStateWithLifecycle()
+    val userName by viewModel.userName.collectAsStateWithLifecycle()
+    val userPicture by viewModel.userPicture.collectAsStateWithLifecycle()
+    val isAuthenticating by viewModel.isAuthenticating.collectAsStateWithLifecycle()
+    val authError by viewModel.authError.collectAsStateWithLifecycle()
+    val showAuthDialog by viewModel.showGoogleSignInDialog.collectAsStateWithLifecycle()
+    val pendingAuthUrl by viewModel.pendingAuthUrl.collectAsStateWithLifecycle()
+    val cliDetectedEmail by viewModel.cliDetectedEmail.collectAsStateWithLifecycle()
+    val isCliLoginRunning by viewModel.isCliLoginRunning.collectAsStateWithLifecycle()
     var showModelDialog by remember { mutableStateOf(false) }
 
     var isRightPanelOpen by rememberSaveable { mutableStateOf(true) }
@@ -753,6 +763,22 @@ fun WorkspaceScreen(
                 showModelDialog = false
             },
             onDismissRequest = { showModelDialog = false }
+        )
+    }
+
+    if (showAuthDialog) {
+        GoogleSignInDialog(
+            userEmail = userEmail,
+            userName = userName,
+            userPicture = userPicture,
+            isAuthenticating = isAuthenticating,
+            authError = authError,
+            pendingAuthUrl = pendingAuthUrl,
+            cliDetectedEmail = cliDetectedEmail,
+            isCliLoginRunning = isCliLoginRunning,
+            onDismissRequest = { viewModel.dismissGoogleSignInDialog() },
+            onLaunchSignIn = { emailHint -> viewModel.startGoogleSignIn(context, emailHint) },
+            onConfirmCode = { code -> viewModel.exchangeManualAuthCode(context, code) }
         )
     }
 }
