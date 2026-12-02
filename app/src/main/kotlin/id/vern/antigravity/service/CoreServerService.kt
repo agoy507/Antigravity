@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import id.vern.antigravity.R
+import id.vern.antigravity.gateway.LocalDnsProxy
 import id.vern.antigravity.gateway.SystemGatewayServer
 import id.vern.antigravity.util.AppLogger
 import kotlinx.coroutines.CoroutineScope
@@ -68,8 +69,10 @@ class CoreServerService : Service() {
         gatewayServer = SystemGatewayServer(this, 45161, wakeLockHolder)
         gatewayServer?.start()
 
+        val proxyPort = LocalDnsProxy.ensureStarted(filesDir)
+
         startBackgroundDaemon()
-        AppLogger.d("Engine", "CoreServerService running on ports 45158 & 45161")
+        AppLogger.d("Engine", "CoreServerService running on ports 45158, 45161 & DNS proxy $proxyPort")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

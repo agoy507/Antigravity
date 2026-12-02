@@ -588,6 +588,17 @@ object BootstrapInstaller {
             export GIT_CONFIG_NOSYSTEM=1
             export GIT_ATTR_NOSYSTEM=1
             export GIT_TERMINAL_PROMPT=0
+            if [ -z "${'$'}{HTTPS_PROXY:-}" ] && [ -z "${'$'}{https_proxy:-}" ]; then
+                PROXY_URL="${'$'}(cat "${filesDir.absolutePath}/home/.gemini/active-proxy-url" 2>/dev/null)"
+                if [ -n "${'$'}PROXY_URL" ]; then
+                    export HTTP_PROXY="${'$'}PROXY_URL"
+                    export HTTPS_PROXY="${'$'}PROXY_URL"
+                    export http_proxy="${'$'}PROXY_URL"
+                    export https_proxy="${'$'}PROXY_URL"
+                    export NO_PROXY="localhost,127.0.0.1,::1"
+                    export no_proxy="localhost,127.0.0.1,::1"
+                fi
+            fi
             # FORK (rombak 2026-12-02): direktori data CLI aktif dibaca dari pointer
             # file yang ditulis aplikasi saat ganti akun (berisi path absolut saja,
             # bukan token), supaya perintah `agy` di terminal memakai akun yang sama
@@ -615,9 +626,12 @@ object BootstrapInstaller {
      * teks (resolv.conf/hosts) milik aplikasi. Bagian yang dulu mem-patch binary
      * resmi `agy` (revert string /sdcard/dns.conf) dan mem-patch path di dalam
      * `libc.so.6` DIHAPUS — binary resmi dan library-nya dipakai apa adanya.
-     * RISIKO YANG BELUM TERUJI: tanpa patch path di libc, glibc akan mencari
-     * resolv.conf di path bawaan Termux yang tidak ada di HP; apakah DNS tetap
-     * jalan harus dites di perangkat (lihat ROMBAK.md).
+     *
+     * Inspeksi `libc.so.6` (glibc 2.44-0 Termux) membuktikan resolver glibc membaca
+     * path hardcoded `/data/data/com.termux/files/usr/glibc/etc/{resolv.conf,hosts,nsswitch.conf,host.conf,gai.conf}`
+     * yang berada di luar sandbox aplikasi ini. Karena itu resolusi DNS CLI kini
+     * ditangani lewat `GODEBUG=netdns=go` (untuk `localhost`) + proxy loopback
+     * `LocalDnsProxy` (DNS native Android `InetAddress`), tanpa memodifikasi binary.
      */
     fun patchGlibcResolvConf(context: Context, engineDir: File) {
         val filesDir = context.filesDir
