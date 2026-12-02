@@ -207,6 +207,10 @@ class AuthDelegate {
      *     atau dimatikan paksa oleh proses `agy` lain.
      *  Foreground service juga dipastikan jalan sebelum login dimulai, supaya
      *  proses aplikasi tetap hidup selama langkah browser.
+     *  3. DIAGNOSIS 2026-12-02: CLI menulis SEMUA pesannya ke STDOUT (stderr
+     *     selalu kosong) — pesan error kini menampilkan ekor stdout + info
+     *     peluncuran, dan membedakan "CLI mati tanpa output" (kemungkinan gagal
+     *     startup) dari "CLI sempat menulis output lalu mati".
      */
     fun startGoogleSignIn(
         context: Context,
@@ -319,19 +323,40 @@ class AuthDelegate {
                 onSuccess(email)
             } else {
                 // Proses login berhenti tanpa menulis token: tampilkan penyebab
-                // sebenarnya (exit code + ekor stderr CLI) dan kembalikan dialog
-                // ke state awal supaya pengguna bisa mulai login lagi — bukan
-                // jalan buntu dengan URL basi.
-                val (recordedExit, tail) = EngineExecutor.getLoginExitInfo()
-                val detail = tail.ifBlank { "tidak ada keterangan" }
-                mutableAuthError.value = "Proses login berhenti (exit=${recordedExit ?: exitCode}): $detail. Tekan 'Start Official CLI Login' untuk memulai lagi."
+                // sebenarnya (exit code + ekor stdout/stderr CLI + info peluncuran)
+                // dan kembalikan dialog ke state awal supaya pengguna bisa mulai
+                // login lagi — bukan jalan buntu dengan URL basi.
+                val info = EngineExecutor.getLoginExitInfo()
+                val urlSeen = mutablePendingAuthUrl.value != null
+                val detail = buildLoginFailureDetail(info, urlSeen)
+                mutableAuthError.value = "Proses login berhenti (exit=${info.exitCode ?: exitCode}): $detail. Tekan 'Start Official CLI Login' untuk memulai lagi."
                 mutablePendingAuthUrl.value = null
-                onLog("Auth", "CLI login finished without writing a token (exit=$exitCode, recorded exit=$recordedExit, stderr: $detail)", true)
+                onLog("Auth", "CLI login finished without writing a token (exit=$exitCode, recorded exit=${info.exitCode}, urlSeen=$urlSeen, hadOutput=${info.hadOutput}, stdout: ${info.stdoutTail.ifBlank { "-" }}, stderr: ${info.stderrTail.ifBlank { "-" }}, launch: ${info.launchInfo})", true)
             }
             pendingLoginDataDir = null
             pendingLoginEmailHint = null
         }
         cliLoginJob = job
+    }
+
+    /**
+     * Susun rincian kegagalan login untuk dialog.
+     *
+     * DIAGNOSIS 2026-12-02: CLI `agy acp --login` menulis SEMUA pesannya ke STDOUT
+     * (stderr selalu kosong), jadi ekor stderr saja tidak pernah menunjukkan
+     * penyebab. Ekor stdout ditampilkan dulu, lalu stderr; keduanya kosong berarti
+     * CLI mati tanpa output sama sekali (kemungkinan gagal startup). URL auth
+     * tidak pernah ditampilkan lengkap — hanya dicatat sempat tampil atau tidak.
+     */
+    private fun buildLoginFailureDetail(info: EngineExecutor.LoginExitInfo, urlSeen: Boolean): String {
+        val parts = listOf(info.stdoutTail, info.stderrTail).filter { it.isNotBlank() }
+        val base = if (parts.isEmpty()) {
+            "tidak ada keterangan — CLI mati tanpa output sama sekali (kemungkinan gagal startup)"
+        } else {
+            parts.joinToString(" | ")
+        }
+        val urlNote = if (urlSeen) "URL login sempat tampil" else "URL login tidak tampil"
+        return "$base ($urlNote)"
     }
 
     fun onActivityResume(
@@ -409,15 +434,16 @@ class AuthDelegate {
         // Proses login sudah tidak ada: beri tahu penyebab sebenarnya (bila
         // tercatat) dan kembalikan dialog ke state awal supaya pengguna bisa
         // mulai login lagi — bukan jalan buntu.
-        val (recordedExit, tail) = EngineExecutor.getLoginExitInfo()
+        val info = EngineExecutor.getLoginExitInfo()
+        val urlSeen = mutablePendingAuthUrl.value != null
         mutableIsCliLoginRunning.value = false
         mutablePendingAuthUrl.value = null
-        mutableAuthError.value = if (recordedExit != null) {
-            "Proses login sudah berhenti (exit=$recordedExit): ${tail.ifBlank { "tidak ada keterangan" }}. Tekan 'Start Official CLI Login' untuk memulai lagi."
+        mutableAuthError.value = if (info.exitCode != null) {
+            "Proses login sudah berhenti (exit=${info.exitCode}): ${buildLoginFailureDetail(info, urlSeen)}. Tekan 'Start Official CLI Login' untuk memulai lagi."
         } else {
             "Tidak ada proses login CLI yang berjalan. Mulai login dulu."
         }
-        onLog("Auth", "No CLI login process is running to receive the code (recorded exit=$recordedExit, stderr: ${tail.ifBlank { "-" }})", true)
+        onLog("Auth", "No CLI login process is running to receive the code (recorded exit=${info.exitCode}, urlSeen=$urlSeen, hadOutput=${info.hadOutput}, stdout: ${info.stdoutTail.ifBlank { "-" }}, stderr: ${info.stderrTail.ifBlank { "-" }}, launch: ${info.launchInfo})", true)
         Toast.makeText(context, mutableAuthError.value, Toast.LENGTH_LONG).show()
     }
 

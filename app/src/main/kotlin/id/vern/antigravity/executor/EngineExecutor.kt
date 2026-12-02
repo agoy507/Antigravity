@@ -244,6 +244,14 @@ object EngineExecutor {
         val targetCwd = if (workingDir != null && workingDir.exists() && workingDir.isDirectory) workingDir else homeDir
         val cliDataDir = appDataDirOverride ?: OAuthManager.activeCliDataDir(context)
 
+        // DIAGNOSIS LOGIN 2026-12-02: rekam info peluncuran (tanpa token) supaya
+        // kegagalan login bisa ditelusuri dari log — binary mana, path data, HOME.
+        if (isLogin) {
+            lastLoginLaunchInfo = "ldBin=${ldBin.absolutePath} ada=${ldBin.exists()} | " +
+                "agyBin=${agyBin.absolutePath} ada=${agyBin.exists()} | " +
+                "APP_DATA_DIR=${cliDataDir.absolutePath} | HOME=${homeDir.absolutePath}"
+        }
+
         try {
             BootstrapInstaller.ensurePermissions(context)
 
@@ -341,6 +349,7 @@ object EngineExecutor {
                 env["APPLICATION_ID"] = context.packageName
                 env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
 
+                if (isLogin) lastLoginLaunchInfo += " | cmd=${cmdList.joinToString(" ")}"
                 streamProcess(pb, onOutputLine, isLogin)
             } catch (e: Exception) {
                 onOutputLine("Direct engine execution failed: ${e.message}", true)
@@ -394,6 +403,7 @@ object EngineExecutor {
                 env["AGY_APPLICATION_ID"] = context.packageName
                 env["APPLICATION_ID"] = context.packageName
                 env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
+                if (isLogin) lastLoginLaunchInfo += " | cmd=${cmdList.joinToString(" ")}"
                 streamProcess(pb, onOutputLine, isLogin)
             } catch (e: Exception) {
                 onOutputLine("Engine wrapper execution failed: ${e.message}", true)
@@ -401,6 +411,7 @@ object EngineExecutor {
             }
         }
 
+        if (isLogin) lastLoginLaunchInfo += " | binary tidak ditemukan"
         onOutputLine("Antigravity engine binaries not found. Please install via setup wizard.", true)
         -1
     }
@@ -432,7 +443,34 @@ object EngineExecutor {
     @Volatile
     private var lastLoginStderrTail: String = ""
 
+    /**
+     * Ekor stdout proses login terakhir.
+     * DIAGNOSIS 2026-12-02: CLI `agy acp --login` menulis SEMUA pesannya ke STDOUT
+     * (stderr selalu kosong) — tanpa ekor stdout, penyebab kegagalan tidak pernah terlihat.
+     */
+    @Volatile
+    private var lastLoginStdoutTail: String = ""
+
     private val loginStderrLines = Collections.synchronizedList(mutableListOf<String>())
+
+    private val loginStdoutLines = Collections.synchronizedList(mutableListOf<String>())
+
+    /** True bila proses login sempat menulis output apa pun. False = mati tanpa output (kemungkinan gagal startup). */
+    @Volatile
+    private var lastLoginHadOutput: Boolean = false
+
+    /** Info peluncuran login terakhir (command, keberadaan binary, path env) — untuk diagnosis, tanpa token. */
+    @Volatile
+    private var lastLoginLaunchInfo: String = ""
+
+    /** Info diagnosis proses login terakhir yang selesai. */
+    data class LoginExitInfo(
+        val exitCode: Int?,
+        val stdoutTail: String,
+        val stderrTail: String,
+        val hadOutput: Boolean,
+        val launchInfo: String
+    )
 
     fun isAgyRunning(): Boolean = activeAgyProcess != null
 
@@ -445,8 +483,25 @@ object EngineExecutor {
         }
     }
 
-    /** (exitCode, ekor stderr) proses login terakhir yang selesai. */
-    fun getLoginExitInfo(): Pair<Int?, String> = Pair(lastLoginExitCode, lastLoginStderrTail)
+    /** Info diagnosis proses login terakhir yang selesai (exit code + ekor stdout/stderr + info peluncuran). */
+    fun getLoginExitInfo(): LoginExitInfo = LoginExitInfo(
+        exitCode = lastLoginExitCode,
+        stdoutTail = lastLoginStdoutTail,
+        stderrTail = lastLoginStderrTail,
+        hadOutput = lastLoginHadOutput,
+        launchInfo = lastLoginLaunchInfo
+    )
+
+    private val authUrlPattern = Regex("https://accounts\\.google\\.com/o/oauth2/auth\\S*")
+
+    /**
+     * Sanitasi satu baris output login untuk ditampilkan di dialog/log:
+     * URL auth diganti marker (URL lengkap tidak pernah ditampilkan), potong maks ~120 karakter.
+     */
+    private fun sanitizeLoginLine(line: String): String {
+        val redacted = authUrlPattern.replace(line, "[URL login]")
+        return if (redacted.length > 120) redacted.take(120) + "…" else redacted
+    }
 
     fun stopAgyProcess() {
         try {
@@ -502,7 +557,10 @@ object EngineExecutor {
             activeLoginProcess = process
             lastLoginExitCode = null
             lastLoginStderrTail = ""
+            lastLoginStdoutTail = ""
+            lastLoginHadOutput = false
             loginStderrLines.clear()
+            loginStdoutLines.clear()
         } else {
             activeAgyProcess = process
         }
@@ -513,7 +571,18 @@ object EngineExecutor {
                     BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
-                            line?.let { onOutputLine(it, false) }
+                            line?.let {
+                                if (isLogin) {
+                                    // CLI menulis semua pesannya ke stdout: simpan 5 baris
+                                    // non-kosong terakhir (sudah disanitasi) untuk diagnosis.
+                                    val clean = sanitizeLoginLine(it)
+                                    if (clean.isNotBlank()) {
+                                        loginStdoutLines.add(clean)
+                                        if (loginStdoutLines.size > 5) loginStdoutLines.removeAt(0)
+                                    }
+                                }
+                                onOutputLine(it, false)
+                            }
                         }
                     }
                 } catch (e: Exception) {}
@@ -526,8 +595,11 @@ object EngineExecutor {
                         while (reader.readLine().also { line = it } != null) {
                             line?.let {
                                 if (isLogin) {
-                                    loginStderrLines.add(it)
-                                    if (loginStderrLines.size > 8) loginStderrLines.removeAt(0)
+                                    val clean = sanitizeLoginLine(it)
+                                    if (clean.isNotBlank()) {
+                                        loginStderrLines.add(clean)
+                                        if (loginStderrLines.size > 8) loginStderrLines.removeAt(0)
+                                    }
                                 }
                                 onOutputLine(it, true)
                             }
@@ -551,7 +623,9 @@ object EngineExecutor {
             try { stderrThread.join(1000) } catch (e: Exception) {}
             if (isLogin) {
                 lastLoginExitCode = exitCode
+                lastLoginStdoutTail = loginStdoutLines.takeLast(5).joinToString(" | ")
                 lastLoginStderrTail = loginStderrLines.takeLast(3).joinToString(" | ")
+                lastLoginHadOutput = loginStdoutLines.isNotEmpty() || loginStderrLines.isNotEmpty()
             }
             return exitCode
         } finally {
