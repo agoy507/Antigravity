@@ -1826,14 +1826,19 @@ class AntigravityViewModel : ViewModel() {
                     val authUrlRegex = "(https://accounts\\.google\\.com/o/oauth2/auth\\S+)".toRegex()
 
                     var currentTurn = 0
-                    val maxAutoTurns = 8
+                    val maxAutoTurns = TurnContinuationPolicy.MAX_TOTAL_TURNS
                     var autoContinue = true
                     var exitCode = 0
                     var authRequired = false
+                    var lastNonEmptyTurnText: String? = null
 
                     while (autoContinue && currentTurn < maxAutoTurns && coroutineContext.isActive) {
                         currentTurn++
                         outputSb.clear()
+                        val turnToolStepIds = LinkedHashSet<String>()
+                        var turnStopReason: String? = null
+                        val transcriptFileBefore = TranscriptTurnParser.findActiveTranscriptFile(context, activeCliConvId)
+                        val transcriptSizeBefore = transcriptFileBefore?.length() ?: 0L
 
                         val args = mutableListOf<String>()
                         val currentSec = securityPreset.value.lowercase()
@@ -1879,7 +1884,7 @@ class AntigravityViewModel : ViewModel() {
                         } else if (currentTurn == 1) {
                             prompt
                         } else {
-                            "Continue and complete the task based on previous tool results. Provide thorough analysis or confirmation once finished."
+                            TurnContinuationPolicy.CONTINUATION_PROMPT
                         }
                         args.add(currentPrompt)
 
@@ -2116,6 +2121,9 @@ class AntigravityViewModel : ViewModel() {
                                                 }
 
                                                 val notificationStepId = stepUpdate.optString("step_id").ifBlank { stableStepId }
+                                                synchronized(turnToolStepIds) {
+                                                    turnToolStepIds.add(notificationStepId)
+                                                }
                                                 if (state == "ACTIVE") {
                                                     val toolDesc = when {
                                                         stepKind == AgentStepKind.COMMAND -> "$stepTitle"
@@ -2282,6 +2290,10 @@ class AntigravityViewModel : ViewModel() {
                                     }
                                     "result" -> {
                                         val resultObj = json.optJSONObject("result")
+                                        val sr = resultObj?.optString("stop_reason").orEmpty()
+                                        if (sr.isNotBlank()) {
+                                            turnStopReason = sr
+                                        }
                                         val finalResponse = resultObj?.optString("response")
                                         if (!finalResponse.isNullOrBlank()) {
                                             TerminalSessionManager.appendAgyLine(finalResponse)
@@ -2294,10 +2306,17 @@ class AntigravityViewModel : ViewModel() {
                                             mutableChatMessages.update { list ->
                                                 list.map { msg ->
                                                     if (msg.id == assistantMsgId) {
+                                                        val msgToolCount = msg.steps.count { it.kind != AgentStepKind.THOUGHT }
+                                                        val transcriptToolCount = liveTranscriptSteps?.count { it.kind != AgentStepKind.THOUGHT } ?: 0
+                                                        val resolvedSteps = if (currentTurn > 1 && transcriptToolCount < msgToolCount) {
+                                                            msg.steps
+                                                        } else {
+                                                            liveTranscriptSteps ?: msg.steps
+                                                        }
                                                         msg.copy(
                                                             content = currentOutput,
                                                             thinking = liveThinking ?: msg.thinking,
-                                                            steps = liveTranscriptSteps ?: msg.steps
+                                                            steps = resolvedSteps
                                                         )
                                                     } else msg
                                                 }
@@ -2376,16 +2395,37 @@ class AntigravityViewModel : ViewModel() {
                                 outputStr.contains("authentication failed", ignoreCase = true) ||
                                 outputStr.contains("visit the url to log in", ignoreCase = true)
 
-                        val intermediateParsed = parseTranscriptTurn(context, activeCliConvId)
+                        val transcriptFileAfter = TranscriptTurnParser.findActiveTranscriptFile(context, activeCliConvId)
+                        val transcriptUpdated = transcriptFileAfter != null &&
+                            (transcriptFileAfter != transcriptFileBefore || transcriptFileAfter.length() > transcriptSizeBefore)
+                        val intermediateParsed = if (transcriptUpdated) parseTranscriptTurn(context, activeCliConvId) else ParsedTranscriptTurn()
                         val transcriptResponse = intermediateParsed.assistantResponse
-                        val hasTextOutput = outputSb.isNotBlank() || !transcriptResponse.isNullOrBlank()
-                        val liveTranscriptSteps = intermediateParsed.steps
-                        val hasExecutedSteps = !liveTranscriptSteps.isNullOrEmpty()
+                        val transcriptToolCount = intermediateParsed.steps?.count { it.kind != AgentStepKind.THOUGHT } ?: 0
+                        val liveToolCount = synchronized(turnToolStepIds) { turnToolStepIds.size }
+                        val turnExecutedToolCount = maxOf(liveToolCount, transcriptToolCount)
+                        val turnText = outputSb.toString().trim().ifBlank { transcriptResponse?.trim().orEmpty() }
+                        if (turnText.isNotBlank() && !TurnContinuationPolicy.isIncompleteStepText(turnText)) {
+                            lastNonEmptyTurnText = turnText
+                        }
 
-                        if (exitCode != 0 || authRequired || hasTextOutput || !hasExecutedSteps) {
+                        val decision = TurnContinuationPolicy.evaluate(
+                            TurnEvaluationInput(
+                                currentTurn = currentTurn,
+                                exitCode = exitCode,
+                                authRequired = authRequired,
+                                hasActiveSession = !activeCliConvId.isNullOrBlank(),
+                                turnText = turnText,
+                                turnExecutedToolCount = turnExecutedToolCount,
+                                stopReason = turnStopReason
+                            )
+                        )
+                        if (!decision.shouldContinue) {
                             autoContinue = false
+                            if (currentTurn > 1 || turnExecutedToolCount > 0 || exitCode != 0) {
+                                addLog("Agent", "Turn $currentTurn stop (${decision.reason}): exitCode=$exitCode, liveTools=$liveToolCount, transcriptTools=$transcriptToolCount, textLen=${turnText.length}, stopReason=${turnStopReason ?: "none"}")
+                            }
                         } else {
-                            addLog("Agent", "Turn $currentTurn completed with intermediate tool execution. Continuing to next turn for completion...")
+                            addLog("Agent", "Turn $currentTurn incomplete (${decision.reason}; liveTools=$liveToolCount, transcriptTools=$transcriptToolCount, stopReason=${turnStopReason ?: "none"}). Continuing (${currentTurn}/${TurnContinuationPolicy.MAX_AUTO_CONTINUATIONS})...")
                         }
                     }
 
@@ -2407,7 +2447,10 @@ class AntigravityViewModel : ViewModel() {
                         ?: currentSteps.find { it.kind == AgentStepKind.THOUGHT }?.detail
 
                     val transcriptSteps = finalParsed.steps
-                    val finalSteps = if (!transcriptSteps.isNullOrEmpty()) {
+                    val currentToolCount = currentSteps.count { it.kind != AgentStepKind.THOUGHT }
+                    val transcriptToolCount = transcriptSteps?.count { it.kind != AgentStepKind.THOUGHT } ?: 0
+                    val preferCurrentSteps = currentTurn > 1 && currentToolCount > transcriptToolCount
+                    val finalSteps = if (!transcriptSteps.isNullOrEmpty() && !preferCurrentSteps) {
                         val liveThoughtSteps = currentSteps.filter { it.kind == AgentStepKind.THOUGHT }
                         var thoughtIdx = 0
                         transcriptSteps.map { step ->
@@ -2459,6 +2502,8 @@ class AntigravityViewModel : ViewModel() {
                         outputSb.toString().trim()
                     } else if (!transcriptResponse.isNullOrBlank()) {
                         transcriptResponse
+                    } else if (!lastNonEmptyTurnText.isNullOrBlank()) {
+                        lastNonEmptyTurnText!!
                     } else if (finalSteps.isNotEmpty()) {
                         val executedNames = finalSteps.filter { it.kind != AgentStepKind.THOUGHT }.map { it.title }
                         if (executedNames.isNotEmpty()) {
@@ -2470,7 +2515,7 @@ class AntigravityViewModel : ViewModel() {
                         context.getString(R.string.chat_task_completed)
                     }
 
-                    addLog("Agent", "Turn completed ($durText). Output: ${finalContent.take(150)}")
+                    addLog("Agent", "Turn completed ($durText, turns=$currentTurn, exitCode=$exitCode). Output: ${finalContent.take(150)}")
                     TerminalSessionManager.appendAgyLine("[AGY] Turn $currentTurn completed ($durText)")
 
                     mutableChatMessages.update { list ->

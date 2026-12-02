@@ -34,21 +34,22 @@ object TranscriptTurnParser {
         val homeDir = File(filesDir, "home")
         val envHome = System.getenv("HOME")?.let { File(it) }
         val envAppData = System.getenv("ANTIGRAVITY_APP_DATA_DIR")?.let { File(it) }
-        val candidateBaseDirs = mutableListOf(
+        val rawCandidateBaseDirs = mutableListOf(
+            // FORK: prioritaskan direktori brain milik akun aktif (multi-akun).
+            File(id.vern.antigravity.oauth.OAuthManager.activeCliDataDir(context), "brain"),
             File(homeDir, ".gemini/antigravity-cli/brain"),
             File(filesDir, ".gemini/antigravity-cli/brain"),
             File(filesDir, ".gemini/antigravity-app/brain"),
-            File(homeDir, ".gemini/antigravity-app/brain"),
-            // FORK: sertakan direktori brain milik akun aktif (multi-akun).
-            File(id.vern.antigravity.oauth.OAuthManager.activeCliDataDir(context), "brain")
+            File(homeDir, ".gemini/antigravity-app/brain")
         )
         if (envAppData != null && envAppData.exists()) {
-            candidateBaseDirs.add(File(envAppData, "brain"))
+            rawCandidateBaseDirs.add(File(envAppData, "brain"))
         }
         if (envHome != null && envHome != homeDir && envHome != filesDir && envHome.exists()) {
-            candidateBaseDirs.add(File(envHome, ".gemini/antigravity-cli/brain"))
-            candidateBaseDirs.add(File(envHome, ".gemini/antigravity-app/brain"))
+            rawCandidateBaseDirs.add(File(envHome, ".gemini/antigravity-cli/brain"))
+            rawCandidateBaseDirs.add(File(envHome, ".gemini/antigravity-app/brain"))
         }
+        val candidateBaseDirs = rawCandidateBaseDirs.distinctBy { it.absolutePath }
 
         if (!cliConvId.isNullOrBlank()) {
             for (baseDir in candidateBaseDirs) {
@@ -77,9 +78,6 @@ object TranscriptTurnParser {
                     }
                 }
             }
-        }
-        if (newestFile != null && !cliConvId.isNullOrBlank()) {
-            transcriptFileCache[cliConvId] = newestFile
         }
         return newestFile
     }

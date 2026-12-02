@@ -5,6 +5,7 @@ import android.system.Os
 import id.vern.antigravity.gateway.LocalDnsProxy
 import id.vern.antigravity.install.BootstrapInstaller
 import id.vern.antigravity.oauth.OAuthManager
+import id.vern.antigravity.util.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
@@ -14,6 +15,7 @@ import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.Collections
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -960,6 +962,21 @@ object EngineExecutor {
             return null
         }
 
+        fun extractChunkText(upd: JSONObject): String {
+            val direct = upd.optJSONObject("content")?.optString("text", "").orEmpty()
+            if (direct.isNotEmpty()) return direct
+            val contentArr = upd.optJSONArray("content") ?: return ""
+            val sb = StringBuilder()
+            for (i in 0 until contentArr.length()) {
+                val item = contentArr.optJSONObject(i) ?: continue
+                val t = item.optString("text", "").ifEmpty {
+                    item.optJSONObject("content")?.optString("text", "").orEmpty()
+                }
+                if (t.isNotEmpty()) sb.append(t)
+            }
+            return sb.toString()
+        }
+
         return@withContext try {
             val writer = BufferedWriter(OutputStreamWriter(process.outputStream, Charsets.UTF_8))
             val reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
@@ -976,6 +993,65 @@ object EngineExecutor {
                 writer.flush()
             }
 
+            fun sendRpcResult(idValue: Any, result: JSONObject) {
+                val resp = JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("id", idValue)
+                    put("result", result)
+                }
+                writer.write(resp.toString())
+                writer.newLine()
+                writer.flush()
+            }
+
+            fun sendRpcError(idValue: Any, code: Int, message: String) {
+                val resp = JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("id", idValue)
+                    put("error", JSONObject().apply {
+                        put("code", code)
+                        put("message", message)
+                    })
+                }
+                writer.write(resp.toString())
+                writer.newLine()
+                writer.flush()
+            }
+
+            fun selectAllowOutcome(params: JSONObject?): Pair<JSONObject, String> {
+                val options = params?.optJSONArray("options")
+                var allowAlwaysId: String? = null
+                var allowOnceId: String? = null
+                var allowFallbackId: String? = null
+                var firstOptionId: String? = null
+                if (options != null) {
+                    for (i in 0 until options.length()) {
+                        val opt = options.optJSONObject(i) ?: continue
+                        val optionId = opt.optString("optionId").ifBlank { opt.optString("id") }.trim()
+                        if (optionId.isEmpty()) continue
+                        if (firstOptionId == null) firstOptionId = optionId
+                        val kind = opt.optString("kind").trim().lowercase()
+                        when {
+                            kind == "allow_always" && allowAlwaysId == null -> allowAlwaysId = optionId
+                            kind == "allow_once" && allowOnceId == null -> allowOnceId = optionId
+                            (kind.startsWith("allow") || optionId.lowercase().contains("allow")) && allowFallbackId == null ->
+                                allowFallbackId = optionId
+                        }
+                    }
+                }
+                val chosenId = allowAlwaysId ?: allowOnceId ?: allowFallbackId ?: firstOptionId
+                return if (!chosenId.isNullOrBlank()) {
+                    JSONObject().apply {
+                        put("outcome", "selected")
+                        put("optionId", chosenId)
+                    } to chosenId
+                } else {
+                    JSONObject().apply {
+                        put("outcome", "cancelled")
+                    } to "cancelled"
+                }
+            }
+
             fun readUntilResponse(expectedId: Int): JSONObject? {
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
@@ -987,7 +1063,7 @@ object EngineExecutor {
                         val upd = msg.optJSONObject("params")?.optJSONObject("update") ?: continue
                         when (upd.optString("sessionUpdate")) {
                             "agent_thought_chunk" -> {
-                                val chunk = upd.optJSONObject("content")?.optString("text", "") ?: ""
+                                val chunk = extractChunkText(upd)
                                 if (chunk.isNotEmpty()) {
                                     if (thoughtStartMs == 0L) thoughtStartMs = System.currentTimeMillis()
                                     thoughtSb.append(chunk)
@@ -1020,9 +1096,11 @@ object EngineExecutor {
                                 val toolInfo = JSONObject().apply {
                                     if (argsObj != null) put("args", argsObj)
                                 }
+                                val callId = upd.optString("toolCallId").trim()
                                 val stepObj = JSONObject().apply {
                                     put("step_type", "tool")
                                     put("state", state)
+                                    if (callId.isNotEmpty()) put("step_id", callId)
                                     put("tool_name", toolName)
                                     put("tool_info", toolInfo)
                                     extractToolOutput(upd)?.let { put("output", it) }
@@ -1036,7 +1114,7 @@ object EngineExecutor {
                             }
                             "agent_message_chunk" -> {
                                 flushThoughtDone()
-                                val chunk = upd.optJSONObject("content")?.optString("text", "") ?: ""
+                                val chunk = extractChunkText(upd)
                                 if (chunk.isNotEmpty()) {
                                     responseSb.append(chunk)
                                     val stepObj = JSONObject().apply {
@@ -1053,7 +1131,20 @@ object EngineExecutor {
                                 }
                             }
                         }
-                    } else if (msg.has("id") && msg.optInt("id", -1) == expectedId) {
+                    } else if (method == "session/request_permission" && msg.has("id")) {
+                        val reqId = msg.opt("id")
+                        if (reqId != null && reqId != JSONObject.NULL) {
+                            val (outcomeObj, chosenId) = selectAllowOutcome(msg.optJSONObject("params"))
+                            sendRpcResult(reqId, JSONObject().put("outcome", outcomeObj))
+                            AppLogger.d("Engine", "ACP auto-answered session/request_permission: option=$chosenId")
+                        }
+                    } else if (method.isNotEmpty() && msg.has("id")) {
+                        val reqId = msg.opt("id")
+                        if (reqId != null && reqId != JSONObject.NULL) {
+                            sendRpcError(reqId, -32601, "Method not supported by client: $method")
+                            AppLogger.d("Engine", "ACP unsupported server request rejected: $method")
+                        }
+                    } else if (method.isEmpty() && msg.has("id") && msg.optInt("id", -1) == expectedId) {
                         return msg
                     }
                 }
@@ -1135,6 +1226,7 @@ object EngineExecutor {
             flushThoughtDone()
 
             if (promptResp == null) {
+                AppLogger.e("Engine", "ACP session/prompt ended without response (session=$activeSessionId, responseLen=${responseSb.length})")
                 return@withContext -1
             }
             if (promptResp.has("error")) {
@@ -1143,20 +1235,24 @@ object EngineExecutor {
                 return@withContext 1
             }
 
+            val stopReason = promptResp.optJSONObject("result")?.optString("stopReason").orEmpty()
             onOutputLine(JSONObject().apply {
                 put("event", "result")
                 put("conversation_id", activeSessionId)
                 put("result", JSONObject().apply {
                     put("status", "SUCCESS")
                     put("response", responseSb.toString())
+                    if (stopReason.isNotBlank()) put("stop_reason", stopReason)
                 })
             }.toString(), false)
             0
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLogger.e("Engine", "ACP turn exception (session=$activeSessionId): ${e.message}")
             if (activeSessionId.isBlank()) ACP_UNAVAILABLE else -1
         } finally {
             try { process.outputStream.close() } catch (_: Exception) {}
-            try { process.destroy() } catch (_: Exception) {}
+            try { process.waitFor(400, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
+            try { if (process.isAlive) process.destroy() } catch (_: Exception) {}
             try { stderrThread.join(500) } catch (_: Exception) {}
             activeAgyProcess = null
         }
