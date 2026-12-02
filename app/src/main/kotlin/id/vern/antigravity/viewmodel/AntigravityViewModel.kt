@@ -696,7 +696,9 @@ class AntigravityViewModel : ViewModel() {
                 restartCoreService(context)
                 refreshCliModels(context, force = true)
                 addLog("Auth", "Google sign-in successful: $email")
-                Toast.makeText(context.applicationContext, context.getString(R.string.auth_signed_in_success, email ?: ""), Toast.LENGTH_SHORT).show()
+                viewModelScope.launch(Dispatchers.Main) {
+                    Toast.makeText(context.applicationContext, context.getString(R.string.auth_signed_in_success, email ?: ""), Toast.LENGTH_SHORT).show()
+                }
                 viewModelScope.launch {
                     delay(2500)
                     refreshUserQuota(context)
@@ -747,7 +749,9 @@ class AntigravityViewModel : ViewModel() {
                 restartCoreService(context)
                 refreshCliModels(context, force = true)
                 addLog("Auth", "Google sign-in successful: $email")
-                Toast.makeText(context.applicationContext, context.getString(R.string.auth_signed_in_success, email ?: ""), Toast.LENGTH_SHORT).show()
+                viewModelScope.launch(Dispatchers.Main) {
+                    Toast.makeText(context.applicationContext, context.getString(R.string.auth_signed_in_success, email ?: ""), Toast.LENGTH_SHORT).show()
+                }
                 viewModelScope.launch {
                     delay(2500)
                     refreshUserQuota(context)
