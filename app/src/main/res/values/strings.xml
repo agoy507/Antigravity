@@ -61,17 +61,22 @@
     <string name="settings_env_val">Antigravity Native Userspace (Bionic ARM64)</string>
 
     <string name="google_signin_title">Sign In with Google</string>
-    <string name="google_signin_desc">Tap the button below to sign in with your Google account. Your browser will open, and once you approve access, Antigravity will connect automatically.</string>
-    <string name="google_signin_btn">Open Google Sign-In</string>
-    <string name="google_signin_code_label">Paste Authorization Code or Token</string>
+    <string name="google_signin_desc">Sign-in is performed by the official Antigravity CLI. Tap the button below to start it: the CLI will show a Google login link — open it in your browser, approve access, then paste the authorization code back here. The app never sees or stores your token.</string>
+    <string name="google_signin_btn">Start Official CLI Login</string>
+    <string name="google_signin_code_label">Paste Authorization Code</string>
     <string name="google_signin_code_placeholder">Paste auth code from browser here...</string>
-    <string name="google_signin_submit">Confirm Sign-In</string>
+    <string name="google_signin_submit">Send Code to CLI</string>
     <string name="google_signin_dismiss">Later</string>
     <string name="google_signin_success">Google authentication initiated successfully!</string>
     <string name="google_signin_success_title">Sign In Successful</string>
     <string name="google_signin_account_connected">Connected Account:</string>
-    <string name="google_signin_token_saved">Authentication token has been automatically saved. You can now use Antigravity.</string>
+    <string name="google_signin_token_saved">Login is managed by the official Antigravity CLI. This app never reads your token.</string>
     <string name="google_signin_waiting">Waiting for authorization in browser...</string>
+    <string name="google_signin_waiting_url">Waiting for the login link from the official CLI...</string>
+    <string name="google_signin_open_browser">Open in Browser</string>
+    <string name="google_signin_email_hint_label">Google account email (optional, display only)</string>
+    <string name="google_signin_email_hint_placeholder">you@gmail.com</string>
+    <string name="google_signin_detected_email">Detected account: %1$s</string>
 
     <string name="btn_ok">OK</string>
     <string name="btn_cancel">Cancel</string>
@@ -136,18 +141,16 @@
     <string name="account_tap_to_sign_in">Not signed in (Tap to sign in)</string>
     <string name="account_sign_in_title">Sign in to Antigravity</string>
     <string name="account_details_header">Authentication Details</string>
-    <string name="account_token_path">Token File: ~/.gemini/antigravity-oauth-token</string>
-    <string name="account_status_active">Session Status: OAuth 2.0 Active</string>
+    <string name="account_token_path">Token file: ~/.gemini/antigravity-cli/antigravity-oauth-token (managed by the official CLI — this app never reads it)</string>
+    <string name="account_status_active">Session Status: Active (official CLI)</string>
     <string name="account_status_disconnected">Session Status: Disconnected</string>
-    <string name="account_btn_refresh_token">Refresh Token</string>
+    <string name="account_btn_refresh_token">Refresh Status</string>
     <string name="account_btn_sign_out">Sign Out</string>
     <string name="account_btn_sign_in">Sign In with Google</string>
     <string name="account_sign_out_confirm_title">Sign Out</string>
     <string name="account_sign_out_confirm_message">Are you sure you want to sign out of %1$s (%2$s)?</string>
-    <string name="account_toast_token_refreshed">Authentication token refreshed</string>
+    <string name="account_toast_token_refreshed">Login status refreshed</string>
     <string name="account_toast_signed_out">Signed out successfully</string>
-    <string name="account_token_label">Access Token</string>
-    <string name="account_token_copied">Access token copied to clipboard</string>
     <string name="account_btn_models_usage">Models &amp; Usage</string>
 
     <string name="chat_new_conversation">New Conversation</string>

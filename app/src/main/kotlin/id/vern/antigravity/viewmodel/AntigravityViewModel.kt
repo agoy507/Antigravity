@@ -251,6 +251,7 @@ class AntigravityViewModel : ViewModel() {
     val authError: StateFlow<String?> = authDelegate.authError
     val showGoogleSignInDialog: StateFlow<Boolean> = authDelegate.showGoogleSignInDialog
     val pendingAuthUrl: StateFlow<String?> = authDelegate.pendingAuthUrl
+    val cliDetectedEmail: StateFlow<String?> = authDelegate.cliDetectedEmail
     val userEmail: StateFlow<String?> = authDelegate.userEmail
     val userName: StateFlow<String> = authDelegate.userName
     val userPicture: StateFlow<String?> = authDelegate.userPicture
@@ -680,10 +681,11 @@ class AntigravityViewModel : ViewModel() {
             }
         }
 
-    fun startGoogleSignIn(context: Context) =
+    fun startGoogleSignIn(context: Context, emailHint: String? = null) =
         authDelegate.startGoogleSignIn(
             context = context,
             scope = viewModelScope,
+            emailHint = emailHint,
             onSuccess = { email ->
                 mutableUserQuotaSummary.value = null
                 mutableCodeAssistTier.value = null
@@ -732,7 +734,6 @@ class AntigravityViewModel : ViewModel() {
             onStdinSent = {
                 viewModelScope.launch {
                     delay(1500)
-                    OAuthManager.checkAndImportExistingToken(context)
                     refreshAuthState(context)
                     restartCoreService(context)
                 }
@@ -1805,10 +1806,9 @@ class AntigravityViewModel : ViewModel() {
                         TerminalSessionManager.appendAgyLine("Working Directory: ${validWsDir.absolutePath}")
                     }
 
-                    OAuthManager.checkAndImportExistingToken(context)
-                    OAuthManager.refreshTokenIfNeeded(context)
-                    OAuthManager.syncCompanionStateFiles(context)
-
+                    // FORK: tidak ada lagi impor/refresh token oleh aplikasi sebelum
+                    // turn — bila CLI belum login, engine akan mencetak URL auth dan
+                    // dialog login muncul lewat pendeteksi authUrlRegex di bawah.
                     var activeCliConvId: String? = priorCliSession
                     var lastStreamUpdateMs = 0L
                     var lastStepUpdateMs = 0L
@@ -2388,8 +2388,6 @@ class AntigravityViewModel : ViewModel() {
                     authDelegate.setPendingAuthUrl(null)
 
                     if (exitCode == 0) {
-                        OAuthManager.checkAndImportExistingToken(context)
-                        OAuthManager.syncCompanionStateFiles(context)
                         refreshAuthState(context)
                     } else if (authRequired) {
                         authDelegate.showGoogleSignInDialog()

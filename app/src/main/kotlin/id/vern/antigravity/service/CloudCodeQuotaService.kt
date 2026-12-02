@@ -1,17 +1,14 @@
 package id.vern.antigravity.service
 
 import android.content.Context
-import android.os.Environment
 import android.util.Log
 import id.vern.antigravity.data.AvailableModelInfo
 import id.vern.antigravity.data.CodeAssistTier
 import id.vern.antigravity.data.ModelAvailability
 import id.vern.antigravity.data.QuotaBucket
 import id.vern.antigravity.data.QuotaGroup
-import id.vern.antigravity.data.TierInfo
 import id.vern.antigravity.data.UserQuotaSummary
 import id.vern.antigravity.executor.EngineExecutor
-import id.vern.antigravity.oauth.OAuthManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -19,7 +16,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.OutputStreamWriter
 import java.net.ConnectException
-import java.net.HttpURLConnection
 import java.net.Socket
 import java.net.URL
 import java.security.SecureRandom
@@ -32,17 +28,19 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509ExtendedTrustManager
-import javax.net.ssl.X509TrustManager
 
 object CloudCodeQuotaService {
     private const val TAG = "CloudCodeQuota"
-    private val CLOUDCODE_API_BASES = listOf(
-        "https://daily-cloudcode-pa.googleapis.com",
-        "https://cloudcode-pa.googleapis.com"
-    )
-    private const val QUOTA_PATH = "/v1internal:retrieveUserQuotaSummary"
-    private const val MODELS_PATH = "/v1internal:fetchAvailableModels"
-    private const val TIER_PATH = "/v1internal:loadCodeAssist"
+    // FORK (rombak 2026-12-02): pemanggilan langsung ke API internal Cloud Code
+    // dengan Bearer token aplikasi DIHAPUS total (CLOUDCODE_API_BASES, QUOTA_PATH,
+    // MODELS_PATH, TIER_PATH, makePostRequest*). Kuota hanya diperoleh lewat dua
+    // jalur resmi yang tidak memakai token aplikasi: (1) `agy` CLI /usage,
+    // (2) Language Server lokal di loopback. Bila keduanya gagal, kuota tidak
+    // tampil (null) — bukan alasan untuk memakai token.
+    //
+    // CATATAN KEAMANAN (temuan lama, di luar lingkup rombak): cachedSslContext di
+    // bawah masih trust-all-certificates, tapi kini HANYA dipakai untuk HTTPS ke
+    // Language Server lokal di 127.0.0.1 (self-signed, loopback saja).
 
     private val cachedSslContext: SSLContext? by lazy {
         try {
@@ -812,20 +810,11 @@ object CloudCodeQuotaService {
                 }
 
                 var modelsFetchFailed = false
-                if (modelsRespStr.isNullOrBlank() && context != null) {
-                    try {
-                        OAuthManager.refreshTokenIfNeeded(context)
-                        val token = OAuthManager.getAccessToken(context)
-                        if (!token.isNullOrBlank()) {
-                            modelsRespStr = makePostRequestWithFallback(MODELS_PATH, token)
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Remote fetchAvailableModels retry failed: ${e.message}")
-                    }
-                }
                 if (modelsRespStr.isNullOrBlank()) {
+                    // FORK: tidak ada lagi fallback ke API Cloud Code langsung dengan
+                    // Bearer token. Daftar model diperoleh lewat CLI (AgyModelsService).
                     modelsFetchFailed = true
-                    Log.w(TAG, "Local server candidate $port: model list could not be fetched (local GetAvailableModels and remote fetchAvailableModels both failed)")
+                    Log.w(TAG, "Local server candidate $port: model list could not be fetched from local GetAvailableModels (direct Cloud Code API fallback removed)")
                 }
 
                 val summary = parseQuotaSummaryResponse(respStr, modelsRespStr, tier, modelsFetchFailed, context)
@@ -839,42 +828,9 @@ object CloudCodeQuotaService {
         return null
     }
 
-    private fun makePostRequestWithFallback(path: String, token: String): String? {
-        for (baseUrl in CLOUDCODE_API_BASES) {
-            try {
-                val resp = makePostRequest("$baseUrl$path", token)
-                if (!resp.isNullOrBlank()) {
-                    return resp
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Request to $baseUrl$path threw exception: ${e.message}")
-            }
-        }
-        return null
-    }
-
-    private fun makePostRequest(urlStr: String, token: String): String? {
-        val url = URL(urlStr)
-        val conn = url.openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.doOutput = true
-        conn.connectTimeout = 10000
-        conn.readTimeout = 10000
-        conn.setRequestProperty("Authorization", "Bearer $token")
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("User-Agent", "antigravity")
-
-        OutputStreamWriter(conn.outputStream).use { it.write("{}"); it.flush() }
-
-        val code = conn.responseCode
-        return if (code in 200..299) {
-            conn.inputStream.bufferedReader().use { it.readText() }
-        } else {
-            val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
-            Log.w(TAG, "Request to $urlStr failed ($code): $err")
-            null
-        }
-    }
+    // FORK (rombak 2026-12-02): makePostRequestWithFallback / makePostRequest
+    // (POST ke API Cloud Code dengan Bearer token) DIHAPUS bersama seluruh
+    // pemakaiannya.
 
     fun restartLocalLanguageServer(context: Context? = null) {
         val candidates = getCandidateEndpoints(context)
@@ -973,16 +929,9 @@ object CloudCodeQuotaService {
                 ?: return null
             val normalizedQuotaJson = convertAgyUsageJsonToQuotaSummary(raw) ?: return null
 
-            var modelsRespStr: String? = null
-            try {
-                OAuthManager.refreshTokenIfNeeded(context)
-                val token = OAuthManager.getAccessToken(context)
-                if (!token.isNullOrBlank()) {
-                    modelsRespStr = makePostRequestWithFallback(MODELS_PATH, token)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Optional fetchAvailableModels during CLI /usage failed: ${e.message}")
-            }
+            // FORK: tidak ada lagi pengambilan daftar model lewat API Cloud Code
+            // dengan Bearer token. Model diperoleh lewat CLI (AgyModelsService).
+            val modelsRespStr: String? = null
 
             val summary = parseQuotaSummaryResponse(
                 respStr = normalizedQuotaJson,
@@ -1018,94 +967,20 @@ object CloudCodeQuotaService {
             return@withContext localSummary
         }
 
-        OAuthManager.refreshTokenIfNeeded(context)
-        val token = OAuthManager.getAccessToken(context)
-
-        if (!token.isNullOrBlank()) {
-            for (baseUrl in CLOUDCODE_API_BASES) {
-                try {
-                    val modelsRespStr = makePostRequest("$baseUrl$MODELS_PATH", token)
-                    val quotaRespStr = makePostRequest("$baseUrl$QUOTA_PATH", token)
-                    if (quotaRespStr != null || modelsRespStr != null) {
-                        val summary = parseQuotaSummaryResponse(
-                            respStr = quotaRespStr ?: "{}",
-                            modelsRespStr = modelsRespStr,
-                            tier = tier,
-                            modelsFetchFailed = modelsRespStr == null,
-                            context = context
-                        )
-                        if (summary != null && summary.groups.isNotEmpty()) {
-                            Log.i(TAG, "Successfully loaded live quota from $baseUrl for current token (${summary.groups.size} groups)")
-                            return@withContext summary
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to load live quota from $baseUrl: ${e.message}")
-                }
-            }
-        }
-
+        // FORK (rombak 2026-12-02): prioritas 3 (API Cloud Code langsung dengan
+        // Bearer token) DIHAPUS. Bila CLI /usage dan Language Server lokal gagal,
+        // kuota dilaporkan tidak tersedia.
         null
     }
 
-    suspend fun fetchCodeAssistTier(context: Context): CodeAssistTier? = withContext(Dispatchers.IO) {
-        OAuthManager.refreshTokenIfNeeded(context)
-        val token = OAuthManager.getAccessToken(context) ?: return@withContext null
-
-        try {
-            val respStr = makePostRequestWithFallback(TIER_PATH, token) ?: return@withContext null
-            val json = JSONObject(respStr)
-
-            var curTier = TierInfo()
-            if (json.has("currentTier")) {
-                val cObj = json.getJSONObject("currentTier")
-                curTier = TierInfo(
-                    id = cObj.optString("id", ""),
-                    name = cObj.optString("name", "Gemini Code Assist"),
-                    description = cObj.optString("description", ""),
-                    upgradeSubscriptionUri = cObj.optString("upgradeSubscriptionUri", ""),
-                    upgradeSubscriptionText = cObj.optString("upgradeSubscriptionText", "")
-                )
-            } else if (json.has("allowedTiers")) {
-                val arr = json.getJSONArray("allowedTiers")
-                if (arr.length() > 0) {
-                    val cObj = arr.getJSONObject(0)
-                    curTier = TierInfo(
-                        id = cObj.optString("id", "standard-tier"),
-                        name = cObj.optString("name", "Gemini Code Assist"),
-                        description = cObj.optString("description", ""),
-                        upgradeSubscriptionUri = cObj.optString("upgradeSubscriptionUri", ""),
-                        upgradeSubscriptionText = cObj.optString("upgradeSubscriptionText", "")
-                    )
-                }
-            }
-
-            var paidTier: TierInfo? = null
-            if (json.has("paidTier")) {
-                val pObj = json.getJSONObject("paidTier")
-                paidTier = TierInfo(
-                    id = pObj.optString("id", ""),
-                    name = pObj.optString("name", "Google AI Pro"),
-                    description = pObj.optString("description", ""),
-                    upgradeSubscriptionUri = pObj.optString("upgradeSubscriptionUri", ""),
-                    upgradeSubscriptionText = pObj.optString("upgradeSubscriptionText", "")
-                )
-            }
-
-            val resultTier = CodeAssistTier(currentTier = curTier, paidTier = paidTier)
-            val email = OAuthManager.getUserEmail(context)
-            if (!email.isNullOrBlank()) {
-                id.vern.antigravity.oauth.AccountManager.updateAccountTier(
-                    context,
-                    email,
-                    resultTier.normalizedTierString
-                )
-            }
-            resultTier
-        } catch (e: Exception) {
-            Log.e(TAG, "Error fetching code assist tier: ${e.message}", e)
-            null
-        }
+    /**
+     * FORK (rombak 2026-12-02): tier (PRO/ULTRA/dll) dulu diambil lewat API
+     * Cloud Code `loadCodeAssist` dengan Bearer token — jalur itu dihapus, jadi
+     * fungsi ini selalu mengembalikan null (tier tidak diketahui). UI sudah
+     * menangani tier null sebagai "tidak diketahui".
+     */
+    suspend fun fetchCodeAssistTier(context: Context): CodeAssistTier? {
+        Log.i(TAG, "fetchCodeAssistTier: direct Cloud Code API removed by fork; tier unknown")
+        return null
     }
 }
-

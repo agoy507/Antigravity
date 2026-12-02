@@ -5,7 +5,6 @@ import android.os.Environment
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
-import id.vern.antigravity.oauth.OAuthManager
 import id.vern.antigravity.util.AppLogger
 import id.vern.antigravity.util.NetworkDownloader
 import kotlinx.coroutines.Dispatchers
@@ -16,7 +15,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
-import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Date
@@ -590,7 +588,13 @@ object BootstrapInstaller {
             export GIT_CONFIG_NOSYSTEM=1
             export GIT_ATTR_NOSYSTEM=1
             export GIT_TERMINAL_PROMPT=0
-            export ANTIGRAVITY_APP_DATA_DIR="${filesDir.absolutePath}/home/.gemini/antigravity-cli"
+            # FORK (rombak 2026-12-02): direktori data CLI aktif dibaca dari pointer
+            # file yang ditulis aplikasi saat ganti akun (berisi path absolut saja,
+            # bukan token), supaya perintah `agy` di terminal memakai akun yang sama
+            # dengan aplikasi. Fallback: direktori default.
+            APP_DATA_DIR="${'$'}(cat "${filesDir.absolutePath}/home/.gemini/active-cli-data-dir" 2>/dev/null)"
+            if [ -z "${'$'}APP_DATA_DIR" ]; then APP_DATA_DIR="${filesDir.absolutePath}/home/.gemini/antigravity-cli"; fi
+            export ANTIGRAVITY_APP_DATA_DIR="${'$'}APP_DATA_DIR"
             exec "${ldBin.absolutePath}" --library-path "$libraryPath" "${agyBin.absolutePath}" "${'$'}@"
         """.trimIndent() + "\n"
 
@@ -606,6 +610,15 @@ object BootstrapInstaller {
         }
     }
 
+    /**
+     * FORK (rombak 2026-12-02): fungsi ini sekarang HANYA menulis file konfigurasi
+     * teks (resolv.conf/hosts) milik aplikasi. Bagian yang dulu mem-patch binary
+     * resmi `agy` (revert string /sdcard/dns.conf) dan mem-patch path di dalam
+     * `libc.so.6` DIHAPUS — binary resmi dan library-nya dipakai apa adanya.
+     * RISIKO YANG BELUM TERUJI: tanpa patch path di libc, glibc akan mencari
+     * resolv.conf di path bawaan Termux yang tidak ada di HP; apakah DNS tetap
+     * jalan harus dites di perangkat (lihat ROMBAK.md).
+     */
     fun patchGlibcResolvConf(context: Context, engineDir: File) {
         val filesDir = context.filesDir
         val resolvFile = File(filesDir, "resolv.conf")
@@ -639,115 +652,6 @@ object BootstrapInstaller {
                 setReadable(true, false)
             }
         } catch (e: Exception) {}
-
-        val agyBin = File(engineDir, "bin/agy")
-        if (agyBin.isFile) {
-            try {
-                val restored = patchFileInPlace(
-                    agyBin,
-                    "/sdcard/dns.conf".toByteArray(Charsets.US_ASCII),
-                    "/etc/resolv.conf".toByteArray(Charsets.US_ASCII),
-                    replaceAll = true
-                )
-                if (restored) {
-                    agyBin.setReadable(true, false)
-                    agyBin.setExecutable(true, false)
-                    try { Os.chmod(agyBin.absolutePath, 493) } catch (e: Exception) {}
-                    Log.i(TAG, "Reverted legacy /sdcard/dns.conf in agy binary back to clean state")
-                }
-            } catch (e: Exception) {}
-        }
-
-        val candidateLibcFiles = listOf(
-            File(engineDir, "glibc/lib/libc.so.6"),
-            File(engineDir, "lib/libc.so.6"),
-            File(filesDir, "runtime/lib/libc.so.6"),
-            File(filesDir, "tmp/engine/glibc/lib/libc.so.6")
-        ).filter { it.isFile }
-
-        candidateLibcFiles.forEach { libcFile ->
-            try {
-                var modified = false
-
-                val targetResolv = "/data/data/com.termux/files/usr/glibc/etc/resolv.conf".toByteArray(Charsets.US_ASCII)
-                val replacementResolv = resolvFile.absolutePath.toByteArray(Charsets.US_ASCII)
-                if (replacementResolv.size <= targetResolv.size) {
-                    val repBytes = ByteArray(targetResolv.size)
-                    System.arraycopy(replacementResolv, 0, repBytes, 0, replacementResolv.size)
-                    if (patchFileInPlace(libcFile, targetResolv, repBytes, replaceAll = false)) {
-                        modified = true
-                        Log.i(TAG, "Successfully patched ${libcFile.name} resolv.conf path to ${resolvFile.absolutePath}")
-                    }
-                }
-
-                val targetHosts = "/data/data/com.termux/files/usr/glibc/etc/hosts\u0000".toByteArray(Charsets.US_ASCII)
-                val replacementHosts = hostsFile.absolutePath.toByteArray(Charsets.US_ASCII)
-                if (replacementHosts.size + 1 <= targetHosts.size) {
-                    val repBytes = ByteArray(targetHosts.size)
-                    System.arraycopy(replacementHosts, 0, repBytes, 0, replacementHosts.size)
-                    if (patchFileInPlace(libcFile, targetHosts, repBytes, replaceAll = false)) {
-                        modified = true
-                        Log.i(TAG, "Successfully patched ${libcFile.name} hosts path to ${hostsFile.absolutePath}")
-                    }
-                }
-
-                if (modified) {
-                    libcFile.setReadable(true, false)
-                    libcFile.setExecutable(true, false)
-                    try { Os.chmod(libcFile.absolutePath, 493) } catch (e: Exception) {}
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed patching ${libcFile.absolutePath}: ${e.message}")
-            }
-        }
-    }
-
-    private fun patchFileInPlace(file: File, target: ByteArray, replacement: ByteArray, replaceAll: Boolean): Boolean {
-        if (target.isEmpty() || replacement.size != target.size) return false
-        var patched = false
-        RandomAccessFile(file, "rw").use { raf ->
-            val length = raf.length()
-            val windowSize = (1 shl 20) + target.size - 1
-            val buffer = ByteArray(windowSize)
-            var offset = 0L
-            while (offset < length) {
-                raf.seek(offset)
-                val toRead = minOf(windowSize.toLong(), length - offset).toInt()
-                var read = 0
-                while (read < toRead) {
-                    val r = raf.read(buffer, read, toRead - read)
-                    if (r < 0) break
-                    read += r
-                }
-                if (read < target.size) break
-                var i = 0
-                var stop = false
-                while (i <= read - target.size) {
-                    var matches = true
-                    for (j in target.indices) {
-                        if (buffer[i + j] != target[j]) {
-                            matches = false
-                            break
-                        }
-                    }
-                    if (matches) {
-                        raf.seek(offset + i)
-                        raf.write(replacement)
-                        patched = true
-                        if (!replaceAll) {
-                            stop = true
-                            break
-                        }
-                        i += target.size
-                    } else {
-                        i++
-                    }
-                }
-                if (stop || read < windowSize) break
-                offset += read - (target.size - 1)
-            }
-        }
-        return patched
     }
 
     fun ensurePermissions(context: Context) {
@@ -759,19 +663,10 @@ object BootstrapInstaller {
 
         patchGlibcResolvConf(context, engine)
 
-        listOf(
-            File(engine, "bin/agy"),
-            File(filesDir, "tmp/engine/bin/agy"),
-            File(filesDir, "runtime/bin/agy")
-        ).forEach { f ->
-            if (f.exists() && f.isFile) {
-                CoreBinaryPatcher.patchBinary(context, f)
-            }
-        }
-
-        try {
-            id.vern.antigravity.oauth.OAuthManager.syncCompanionStateFiles(context)
-        } catch (e: Exception) {}
+        // FORK (rombak 2026-12-02): binary resmi `agy` TIDAK LAGI di-patch di sini
+        // (dulu: CoreBinaryPatcher.patchBinary — patch syscall/path di dalam binary).
+        // Binary resmi dipakai apa adanya; bila tidak bisa jalan di Android, smoke
+        // test di CoreUpdateManager yang akan menggagalkan update dengan aman.
 
         TermuxShebangRewriter.rewriteDirectory(File(prefix, "bin"), prefix.absolutePath)
         TermuxShebangRewriter.rewriteDirectory(File(prefix, "pkg"), prefix.absolutePath)
@@ -823,10 +718,8 @@ object BootstrapInstaller {
             }
         }
 
-        try {
-            OAuthManager.checkAndImportExistingToken(context)
-            OAuthManager.syncCompanionStateFiles(context)
-        } catch (e: Exception) {}
+        // FORK (rombak 2026-12-02): tidak ada lagi sinkronisasi file token/state
+        // buatan aplikasi di sini — token sepenuhnya milik CLI resmi.
     }
 }
 

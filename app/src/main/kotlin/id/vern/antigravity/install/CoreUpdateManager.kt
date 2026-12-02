@@ -201,9 +201,10 @@ object CoreUpdateManager {
             stagingFile.setExecutable(true, false)
             try { Os.chmod(stagingFile.absolutePath, 493) } catch (e: Exception) {}
 
-            onProgress(0.88f, "Applying Android platform syscall patches...")
-            CoreBinaryPatcher.patchBinary(context, stagingFile)
-
+            // FORK (rombak 2026-12-02): binary resmi dipakai apa adanya — patch
+            // syscall/path di dalam binary (CoreBinaryPatcher) sudah dihapus. Smoke
+            // test --version di bawah menjadi penjaga: bila binary murni tidak bisa
+            // jalan di Android, update gagal dan binary lama dipulihkan.
             onProgress(0.90f, "Installing new Core Engine...")
             if (agyBin.exists()) {
                 if (backupFile.exists()) backupFile.delete()

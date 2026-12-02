@@ -1,5 +1,7 @@
 package id.vern.antigravity.ui.components
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -26,13 +28,19 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -43,6 +51,15 @@ import id.vern.antigravity.R
 import id.vern.antigravity.ui.theme.AntigravityBlue
 import id.vern.antigravity.ui.theme.AntigravityGreen
 
+/**
+ * FORK (rombak 2026-12-02): dialog ini tidak lagi menjalankan OAuth sendiri.
+ * Login dilakukan binary resmi Google (`agy acp --login`):
+ *  - tombol "Start CLI Login" menjalankan proses CLI; CLI mencetak URL auth yang
+ *    ditangkap aplikasi dan ditampilkan di sini,
+ *  - pengguna membuka URL di browser, lalu menempel kode otorisasi; kode itu
+ *    HANYA diteruskan ke stdin proses CLI (onConfirmCode) — aplikasi tidak
+ *    menukar kode dan tidak menerima JSON token.
+ */
 @Composable
 fun GoogleSignInDialog(
     userEmail: String? = null,
@@ -50,11 +67,16 @@ fun GoogleSignInDialog(
     userPicture: String? = null,
     isAuthenticating: Boolean = false,
     authError: String? = null,
+    pendingAuthUrl: String? = null,
+    cliDetectedEmail: String? = null,
     onDismissRequest: () -> Unit,
-    onLaunchSignIn: () -> Unit,
+    onLaunchSignIn: (String?) -> Unit,
     onConfirmCode: ((String) -> Unit)? = null
 ) {
     val isLoggedIn = userEmail != null
+    val context = LocalContext.current
+    var emailHint by remember { mutableStateOf("") }
+    var authCode by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismissRequest,
@@ -165,21 +187,113 @@ fun GoogleSignInDialog(
 
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    Button(
-                        onClick = onLaunchSignIn,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AntigravityBlue
+                    if (!isAuthenticating && pendingAuthUrl.isNullOrBlank()) {
+                        // State A: belum ada proses login — isi email (opsional, hanya
+                        // untuk tampilan) lalu mulai login CLI resmi.
+                        OutlinedTextField(
+                            value = emailHint,
+                            onValueChange = { emailHint = it },
+                            label = { Text(stringResource(id = R.string.google_signin_email_hint_label)) },
+                            placeholder = { Text(stringResource(id = R.string.google_signin_email_hint_placeholder)) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
                         )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.OpenInBrowser,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = stringResource(id = R.string.google_signin_btn), fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Button(
+                            onClick = { onLaunchSignIn(emailHint.trim().takeIf { it.isNotBlank() }) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AntigravityBlue
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.OpenInBrowser,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(text = stringResource(id = R.string.google_signin_btn), fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        // State B: proses login CLI berjalan.
+                        if (!pendingAuthUrl.isNullOrBlank()) {
+                            Button(
+                                onClick = {
+                                    try {
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pendingAuthUrl)).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        context.startActivity(intent)
+                                    } catch (e: Exception) {}
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AntigravityBlue
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.OpenInBrowser,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(text = stringResource(id = R.string.google_signin_open_browser), fontWeight = FontWeight.Bold)
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                            OutlinedTextField(
+                                value = authCode,
+                                onValueChange = { authCode = it },
+                                label = { Text(stringResource(id = R.string.google_signin_code_label)) },
+                                placeholder = { Text(stringResource(id = R.string.google_signin_code_placeholder)) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Button(
+                                onClick = {
+                                    val code = authCode.trim()
+                                    if (code.isNotEmpty()) {
+                                        onConfirmCode?.invoke(code)
+                                        authCode = ""
+                                    }
+                                },
+                                enabled = authCode.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AntigravityBlue
+                                )
+                            ) {
+                                Text(text = stringResource(id = R.string.google_signin_submit), fontWeight = FontWeight.Bold)
+                            }
+                            if (!cliDetectedEmail.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = stringResource(id = R.string.google_signin_detected_email, cliDetectedEmail),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    color = AntigravityBlue,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(id = R.string.google_signin_waiting_url),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AntigravityBlue
+                                )
+                            }
+                        }
                     }
 
                     if (isAuthenticating) {
@@ -216,4 +330,3 @@ fun GoogleSignInDialog(
         confirmButton = {}
     )
 }
-

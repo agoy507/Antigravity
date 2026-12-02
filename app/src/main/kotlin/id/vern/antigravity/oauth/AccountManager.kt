@@ -7,12 +7,21 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+/**
+ * FORK (rombak 2026-12-02): akun yang disimpan di sini HANYA metadata
+ * (email/nama/foto/tier + nama direktori data CLI milik akun itu).
+ *
+ * Versi upstream menyimpan `tokenJson` lengkap per akun dan ganti akun dilakukan
+ * dengan menulis ulang file token — pola itu dihapus total. Ganti akun sekarang
+ * hanya mengganti direktori data CLI aktif (ANTIGRAVITY_APP_DATA_DIR); token tiap
+ * akun hidup di direktorinya masing-masing dan hanya ditulis/dibaca CLI resmi.
+ */
 data class StoredAccount(
     val id: String,
     val email: String,
     val name: String,
     val picture: String? = null,
-    val tokenJson: String,
+    val dataDir: String = OAuthManager.DEFAULT_CLI_DATA_DIR_NAME,
     val tier: String = "FREE",
     val lastUsedAt: Long = System.currentTimeMillis()
 ) {
@@ -26,6 +35,7 @@ data class StoredAccount(
 
 object AccountManager {
     private const val ACCOUNTS_FILE_NAME = "accounts_store.json"
+    const val PLACEHOLDER_ACCOUNT_ID = "default"
     private val lock = Any()
 
     private fun getStoreFile(context: Context): File {
@@ -51,34 +61,27 @@ object AccountManager {
                 val obj = arr.getJSONObject(i)
                 val id = obj.optString("id")
                 val email = obj.optString("email")
-                var name = obj.optString("name")
-                var picture = obj.optString("picture").takeIf { it.isNotBlank() }
-                val tokenJson = obj.optString("tokenJson")
+                val name = obj.optString("name")
+                val picture = obj.optString("picture").takeIf { it.isNotBlank() }
+                val dataDir = obj.optString("dataDir").takeIf { it.isNotBlank() }
+                    ?: OAuthManager.DEFAULT_CLI_DATA_DIR_NAME
                 val tier = obj.optString("tier", "FREE")
                 val lastUsedAt = obj.optLong("lastUsedAt", System.currentTimeMillis())
 
-                if (tokenJson.isNotBlank()) {
-                    val profile = OAuthManager.parseProfileFromTokenJson(tokenJson)
-                    val realName = profile.name?.takeIf { it.isNotBlank() }
-                    val realPic = profile.picture?.takeIf { it.isNotBlank() }
-                    if (realName != null && realName != name) {
-                        name = realName
-                        needsPersist = true
-                    }
-                    if (realPic != null && realPic != picture) {
-                        picture = realPic
-                        needsPersist = true
-                    }
+                // Pembersihan satu kali: build lama menyimpan token JSON lengkap di
+                // file ini. Nilainya TIDAK PERNAH dibaca lagi; buang saat load pertama.
+                if (obj.has("tokenJson") && obj.optString("tokenJson").isNotBlank()) {
+                    needsPersist = true
                 }
 
-                if (id.isNotBlank() && email.isNotBlank()) {
+                if (id.isNotBlank()) {
                     list.add(
                         StoredAccount(
                             id = id,
                             email = email,
                             name = name,
                             picture = picture,
-                            tokenJson = tokenJson,
+                            dataDir = dataDir,
                             tier = tier,
                             lastUsedAt = lastUsedAt
                         )
@@ -88,6 +91,7 @@ object AccountManager {
             if (needsPersist) {
                 val activeId = root.optString("activeAccountId").takeIf { it.isNotBlank() }
                 persist(context, activeId, list)
+                AppLogger.d("AccountManager", "Purged legacy token material from accounts store")
             }
             list.sortedByDescending { it.lastUsedAt }
         } catch (e: Exception) {
@@ -117,6 +121,10 @@ object AccountManager {
         return accounts.firstOrNull { it.id == activeId } ?: accounts.firstOrNull()
     }
 
+    /** Nama direktori data CLI milik akun aktif (dipakai OAuthManager.activeCliDataDir). */
+    fun getActiveAccountDataDir(context: Context): String? =
+        getActiveAccount(context)?.dataDir
+
     private fun persist(context: Context, activeId: String?, accounts: List<StoredAccount>) {
         val file = getStoreFile(context)
         try {
@@ -129,7 +137,7 @@ object AccountManager {
                 obj.put("email", acc.email)
                 obj.put("name", acc.name)
                 obj.put("picture", acc.picture ?: "")
-                obj.put("tokenJson", acc.tokenJson)
+                obj.put("dataDir", acc.dataDir)
                 obj.put("tier", acc.tier)
                 obj.put("lastUsedAt", acc.lastUsedAt)
                 arr.put(obj)
@@ -149,24 +157,39 @@ object AccountManager {
         email: String,
         name: String,
         picture: String?,
-        tokenJson: String,
+        dataDir: String = OAuthManager.DEFAULT_CLI_DATA_DIR_NAME,
         tier: String? = null,
         makeActive: Boolean = true
     ): StoredAccount = synchronized(lock) {
         val current = getAccounts(context).toMutableList()
+        // Cocokkan berdasarkan email; bila ada placeholder tanpa email (login lama yang
+        // emailnya belum diketahui), isi placeholder itu dengan akun yang baru login.
         val index = current.indexOfFirst { it.email.equals(email, ignoreCase = true) }
+            .takeIf { it >= 0 }
+            ?: if (email.isNotBlank()) {
+                current.indexOfFirst { it.id == PLACEHOLDER_ACCOUNT_ID && it.email.isBlank() }
+            } else {
+                current.indexOfFirst { it.id == PLACEHOLDER_ACCOUNT_ID }
+            }
         val now = System.currentTimeMillis()
         val existingTier = if (index >= 0) current[index].tier else "FREE"
         val resolvedTier = tier?.uppercase() ?: existingTier
-        val finalName = if (name.isNotBlank()) name else if (index >= 0 && current[index].name.isNotBlank()) current[index].name else email.substringBefore("@")
+        val finalName = if (name.isNotBlank()) name else if (index >= 0 && current[index].name.isNotBlank()) current[index].name else email.substringBefore("@").ifBlank { "Akun Google" }
         val finalPic = picture?.takeIf { it.isNotBlank() } ?: if (index >= 0) current[index].picture else null
+        val finalDataDir = if (index >= 0 && dataDir == OAuthManager.DEFAULT_CLI_DATA_DIR_NAME && current[index].dataDir != OAuthManager.DEFAULT_CLI_DATA_DIR_NAME) {
+            // Jangan menimpa direktori akun yang sudah punya direktori sendiri.
+            current[index].dataDir
+        } else {
+            dataDir
+        }
+        val finalId = email.ifBlank { if (index >= 0) current[index].id else PLACEHOLDER_ACCOUNT_ID }
 
         val stored = StoredAccount(
-            id = email,
+            id = finalId,
             email = email,
             name = finalName,
             picture = finalPic,
-            tokenJson = tokenJson,
+            dataDir = finalDataDir,
             tier = resolvedTier,
             lastUsedAt = now
         )
@@ -177,7 +200,7 @@ object AccountManager {
             current.add(0, stored)
         }
 
-        val activeId = if (makeActive) email else (getActiveAccountId(context) ?: email)
+        val activeId = if (makeActive) finalId else (getActiveAccountId(context) ?: finalId)
         persist(context, activeId, current)
         stored
     }
@@ -208,6 +231,11 @@ object AccountManager {
         }
     }
 
+    /**
+     * Ganti akun aktif. HANYA mengganti penanda akun aktif + profil di prefs —
+     * token TIDAK ditulis ulang. Semua pemanggilan CLI berikutnya memakai direktori
+     * data milik akun yang baru aktif. Mengembalikan true bila akun ditemukan.
+     */
     fun switchAccount(context: Context, accountId: String): Boolean = synchronized(lock) {
         val accounts = getAccounts(context)
         val target = accounts.firstOrNull { it.id.equals(accountId, ignoreCase = true) || it.email.equals(accountId, ignoreCase = true) }
@@ -218,7 +246,6 @@ object AccountManager {
         }
         persist(context, target.id, updatedList)
 
-        OAuthManager.writeRawTokenJson(context, target.tokenJson)
         val prefs = context.getSharedPreferences(OAuthManager.PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit()
             .putString(OAuthManager.KEY_USER_EMAIL, target.email)
@@ -230,10 +257,14 @@ object AccountManager {
         true
     }
 
-    fun removeAccount(context: Context, accountId: String): Boolean = synchronized(lock) {
+    /**
+     * Hapus akun dari daftar. Mengembalikan akun yang dihapus (pemanggil bertanggung
+     * jawab menghapus file token di direktori data akun itu, bila perlu).
+     */
+    fun removeAccount(context: Context, accountId: String): StoredAccount? = synchronized(lock) {
         val accounts = getAccounts(context).toMutableList()
         val index = accounts.indexOfFirst { it.id.equals(accountId, ignoreCase = true) || it.email.equals(accountId, ignoreCase = true) }
-        if (index < 0) return false
+        if (index < 0) return null
 
         val removed = accounts.removeAt(index)
         val currentActive = getActiveAccountId(context)
@@ -247,7 +278,6 @@ object AccountManager {
 
         if (newActiveId != null) {
             val next = accounts.first { it.id == newActiveId }
-            OAuthManager.writeRawTokenJson(context, next.tokenJson)
             val prefs = context.getSharedPreferences(OAuthManager.PREFS_NAME, Context.MODE_PRIVATE)
             prefs.edit()
                 .putString(OAuthManager.KEY_USER_EMAIL, next.email)
@@ -255,37 +285,37 @@ object AccountManager {
                 .putString(OAuthManager.KEY_USER_PICTURE, next.picture)
                 .apply()
         } else {
-            OAuthManager.clearToken(context)
+            OAuthManager.clearUserProfile(context)
         }
 
         AppLogger.d("AccountManager", "Removed account: ${removed.email}")
-        true
+        removed
     }
 
-    fun importExistingTokenIfEmpty(context: Context) {
+    /**
+     * Bila CLI resmi sudah login (file token ada) tapi belum ada metadata akun
+     * (mis. setelah upgrade dari build lama), buat satu entri metadata dari profil
+     * yang tersimpan di prefs. Email bisa kosong bila belum diketahui — pengguna
+     * dapat melengkapi lewat login ulang.
+     */
+    fun importExistingLoginIfEmpty(context: Context) {
         val accounts = getAccounts(context)
         if (accounts.isNotEmpty()) return
+        if (!OAuthManager.hasToken(context)) return
 
-        val email = OAuthManager.getUserEmail(context) ?: return
-        val name = OAuthManager.getUserName(context) ?: email.substringBefore("@")
+        val email = OAuthManager.getUserEmail(context) ?: ""
+        val name = OAuthManager.getUserName(context)
+            ?: email.substringBefore("@").ifBlank { "Akun Google" }
         val picture = OAuthManager.getUserPicture(context)
-        val tokenFile = OAuthManager.tokenFile(context)
-        if (!tokenFile.isFile || tokenFile.length() == 0L) return
-
-        try {
-            val tokenJson = tokenFile.readText(Charsets.UTF_8)
-            saveOrUpdateAccount(
-                context = context,
-                email = email,
-                name = name,
-                picture = picture,
-                tokenJson = tokenJson,
-                tier = "FREE",
-                makeActive = true
-            )
-            AppLogger.d("AccountManager", "Imported existing token as initial account: $email")
-        } catch (e: Exception) {
-            AppLogger.e("AccountManager", "Failed to import existing token: ${e.message}")
-        }
+        saveOrUpdateAccount(
+            context = context,
+            email = email,
+            name = name,
+            picture = picture,
+            dataDir = OAuthManager.DEFAULT_CLI_DATA_DIR_NAME,
+            tier = "FREE",
+            makeActive = true
+        )
+        AppLogger.d("AccountManager", "Imported existing CLI login as account: ${email.ifBlank { "(email belum diketahui)" }}")
     }
 }

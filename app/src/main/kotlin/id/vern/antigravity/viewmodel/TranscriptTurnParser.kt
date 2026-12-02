@@ -38,7 +38,9 @@ object TranscriptTurnParser {
             File(homeDir, ".gemini/antigravity-cli/brain"),
             File(filesDir, ".gemini/antigravity-cli/brain"),
             File(filesDir, ".gemini/antigravity-app/brain"),
-            File(homeDir, ".gemini/antigravity-app/brain")
+            File(homeDir, ".gemini/antigravity-app/brain"),
+            // FORK: sertakan direktori brain milik akun aktif (multi-akun).
+            File(id.vern.antigravity.oauth.OAuthManager.activeCliDataDir(context), "brain")
         )
         if (envAppData != null && envAppData.exists()) {
             candidateBaseDirs.add(File(envAppData, "brain"))

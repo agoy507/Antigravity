@@ -67,6 +67,9 @@ object PermissionConfigService {
         list.add(File(context.filesDir, "home/.gemini/settings.json"))
         list.add(File(context.filesDir, ".gemini/antigravity-cli/settings.json"))
         list.add(File(context.filesDir, "home/.gemini/antigravity-cli/settings.json"))
+        // FORK: sertakan settings.json milik direktori data CLI akun aktif
+        // (multi-akun: tiap akun punya direktorinya sendiri).
+        list.add(File(id.vern.antigravity.oauth.OAuthManager.activeCliDataDir(context), "settings.json"))
         return list
     }
 

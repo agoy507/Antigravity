@@ -9,15 +9,33 @@ import id.vern.antigravity.oauth.StoredAccount
 import id.vern.antigravity.oauth.AccountManager
 import id.vern.antigravity.oauth.OAuthManager
 import id.vern.antigravity.executor.EngineExecutor
-import id.vern.antigravity.service.CloudCodeQuotaService
 import id.vern.antigravity.service.AgyModelsService
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+/**
+ * FORK (rombak 2026-12-02): login TIDAK LAGI dilakukan aplikasi.
+ *
+ * Alur login baru — seluruh OAuth dikerjakan binary resmi Google:
+ *  1. Tombol login menjalankan `agy acp --login` (lewat EngineExecutor.executeAgy,
+ *     yang stdin-nya bisa ditulis aplikasi).
+ *  2. CLI resmi mencetak URL auth di outputnya; aplikasi menangkap URL itu dan
+ *     menampilkannya ke pengguna untuk dibuka di browser.
+ *  3. Pengguna menempel kode otorisasi ke dialog; aplikasi HANYA meneruskan kode
+ *     itu ke stdin proses CLI (sama seperti mengetik di terminal). CLI sendiri yang
+ *     menukar kode jadi token dan menulis file token-nya.
+ *  4. Aplikasi tidak pernah memegang client secret, tidak pernah menukar kode,
+ *     dan tidak pernah membaca isi file token — hanya mengecek keberadaannya.
+ *
+ * Yang dihapus dari versi upstream: startBrowserAuth (PKCE + listener :8085 buatan
+ * aplikasi), exchangeCodeDirectly (penukaran kode + impor JSON token mentah oleh
+ * aplikasi), refreshTokenIfNeeded, dan fetchUserInfo.
+ */
 class AuthDelegate {
     private val mutableUserEmail = MutableStateFlow<String?>(null)
     val userEmail: StateFlow<String?> = mutableUserEmail.asStateFlow()
@@ -43,12 +61,45 @@ class AuthDelegate {
     private val mutablePendingAuthUrl = MutableStateFlow<String?>(null)
     val pendingAuthUrl: StateFlow<String?> = mutablePendingAuthUrl.asStateFlow()
 
+    /** Email yang terdeteksi dari output console CLI saat login (bukan dari file token). */
+    private val mutableCliDetectedEmail = MutableStateFlow<String?>(null)
+    val cliDetectedEmail: StateFlow<String?> = mutableCliDetectedEmail.asStateFlow()
+
+    @Volatile
+    private var cliLoginJob: Job? = null
+    @Volatile
+    private var cliLoginCancelled = false
+    @Volatile
+    private var pendingLoginDataDir: String? = null
+    @Volatile
+    private var pendingLoginEmailHint: String? = null
+
     fun showGoogleSignInDialog() {
         mutableShowGoogleSignInDialog.value = true
     }
 
     fun dismissGoogleSignInDialog() {
+        // Bila proses login CLI sedang berjalan, menutup dialog = membatalkan login.
+        // (Bila dialog muncul saat turn agent berjalan, JANGAN matikan proses agent.)
+        if (cliLoginJob?.isActive == true) {
+            cancelCliLogin()
+            return
+        }
         mutableShowGoogleSignInDialog.value = false
+    }
+
+    private fun cancelCliLogin() {
+        cliLoginCancelled = true
+        try {
+            EngineExecutor.stopAgyProcess()
+        } catch (e: Exception) {}
+        cliLoginJob?.cancel()
+        cliLoginJob = null
+        mutableIsAuthenticating.value = false
+        mutablePendingAuthUrl.value = null
+        mutableShowGoogleSignInDialog.value = false
+        pendingLoginDataDir = null
+        pendingLoginEmailHint = null
     }
 
     fun setPendingAuthUrl(url: String?) {
@@ -60,7 +111,9 @@ class AuthDelegate {
         scope: CoroutineScope,
         onRefreshUserQuota: (Context) -> Unit
     ) {
-        OAuthManager.checkAndImportExistingToken(context)
+        OAuthManager.purgeLegacyTokenCopies(context)
+        AccountManager.importExistingLoginIfEmpty(context)
+        OAuthManager.syncActiveDataDirPointer(context)
         val allAccounts = AccountManager.getAccounts(context)
         mutableAccounts.value = allAccounts
         val email = OAuthManager.getUserEmail(context)
@@ -76,38 +129,9 @@ class AuthDelegate {
         }
 
         onRefreshUserQuota(context)
-
-        scope.launch {
-            if (OAuthManager.refreshTokenIfNeeded(context)) {
-                val newEmail = OAuthManager.getUserEmail(context)
-                mutableUserEmail.value = newEmail
-                val newName = OAuthManager.getUserName(context) ?: if (newEmail != null) {
-                    newEmail.substringBefore("@").replace(".", " ").split(" ")
-                        .joinToString(" ") { word -> word.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() } }
-                } else ""
-                mutableUserName.value = newName
-                val refreshedPic = OAuthManager.getUserPicture(context)
-                if (!refreshedPic.isNullOrBlank()) {
-                    mutableUserPicture.value = refreshedPic
-                }
-                if (newEmail != null) {
-                    onRefreshUserQuota(context)
-                }
-            }
-            val userInfo = OAuthManager.fetchUserInfo(context)
-            if (userInfo != null) {
-                if (!userInfo.name.isNullOrBlank()) {
-                    mutableUserName.value = userInfo.name
-                }
-                if (!userInfo.picture.isNullOrBlank()) {
-                    mutableUserPicture.value = userInfo.picture
-                }
-                if (!userInfo.email.isNullOrBlank()) {
-                    mutableUserEmail.value = userInfo.email
-                }
-            }
-            mutableAccounts.value = AccountManager.getAccounts(context)
-        }
+        // CATATAN: tidak ada lagi refresh token / fetch userinfo oleh aplikasi —
+        // token sepenuhnya milik CLI resmi; aplikasi hanya membaca metadata profil
+        // dari SharedPreferences.
     }
 
     fun switchAccount(
@@ -119,6 +143,8 @@ class AuthDelegate {
         scope.launch {
             val success = AccountManager.switchAccount(context, accountId)
             if (success) {
+                OAuthManager.invalidateCache()
+                OAuthManager.syncActiveDataDirPointer(context)
                 AgyModelsService.invalidateCache()
                 val prefs = context.getSharedPreferences(AntigravityViewModel.PREFS_NAME, Context.MODE_PRIVATE)
                 prefs.edit()
@@ -138,8 +164,12 @@ class AuthDelegate {
         onAccountRemoved: () -> Unit
     ) {
         scope.launch {
-            val success = AccountManager.removeAccount(context, accountId)
-            if (success) {
+            val removed = AccountManager.removeAccount(context, accountId)
+            if (removed != null) {
+                // Hapus file token milik akun yang dihapus (hapus lewat path saja).
+                OAuthManager.clearTokenForDataDir(context, removed.dataDir)
+                OAuthManager.invalidateCache()
+                OAuthManager.syncActiveDataDirPointer(context)
                 val currentActive = AccountManager.getActiveAccount(context)
                 if (currentActive != null) {
                     AgyModelsService.invalidateCache()
@@ -155,55 +185,114 @@ class AuthDelegate {
         }
     }
 
+    /**
+     * Login lewat CLI resmi: menjalankan `agy acp --login` dan meneruskan outputnya.
+     * [emailHint] adalah email yang diketik pengguna di dialog (metadata tampilan saja).
+     */
     fun startGoogleSignIn(
         context: Context,
         scope: CoroutineScope,
+        emailHint: String? = null,
         onSuccess: (String?) -> Unit,
         onLog: (String, String, Boolean) -> Unit
     ) {
-        val pendingUrl = mutablePendingAuthUrl.value
-        if (!pendingUrl.isNullOrBlank()) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pendingUrl)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(intent)
-                onLog("Auth", "Opening official engine PKCE auth URL in browser...", false)
-                mutableShowGoogleSignInDialog.value = true
-                return
-            } catch (e: Exception) {
-                onLog("Auth", "Failed to open auth URL: ${e.message}", true)
-            }
-        }
-
-        if (mutableIsAuthenticating.value) {
+        // Bila proses login CLI sudah berjalan, cukup tampilkan dialognya.
+        if (cliLoginJob?.isActive == true) {
             mutableShowGoogleSignInDialog.value = true
             return
         }
 
-        scope.launch {
+        // Proses `agy` lain (mis. turn agent) sedang berjalan — stdin-nya milik proses itu.
+        if (EngineExecutor.isAgyRunning()) {
+            mutableAuthError.value = "Tunggu proses agent selesai dulu, lalu coba login lagi."
+            mutableShowGoogleSignInDialog.value = true
+            return
+        }
+
+        cliLoginCancelled = false
+        pendingLoginEmailHint = emailHint?.trim()?.takeIf { it.isNotBlank() }
+
+        val job = scope.launch {
             mutableIsAuthenticating.value = true
             mutableAuthError.value = null
+            mutablePendingAuthUrl.value = null
+            mutableCliDetectedEmail.value = null
             mutableShowGoogleSignInDialog.value = true
-            onLog("Auth", "Initiating Google OAuth flow on port 8085...", false)
+            onLog("Auth", "Starting official CLI login (agy acp --login)...", false)
 
-            OAuthManager.startBrowserAuth(
+            // Bila sudah ada akun yang login, login baru memakai direktori data CLI
+            // yang baru supaya token akun lama tidak tertimpa. Bila belum ada login,
+            // pakai direktori akun aktif (default) agar sesi lama tetap terbaca.
+            val loginDataDir = if (OAuthManager.hasToken(context)) {
+                OAuthManager.generatePendingDataDirName()
+            } else {
+                AccountManager.getActiveAccountDataDir(context)
+                    ?: OAuthManager.DEFAULT_CLI_DATA_DIR_NAME
+            }
+            pendingLoginDataDir = loginDataDir
+
+            val authUrlRegex = "(https://accounts\\.google\\.com/o/oauth2/auth\\S+)".toRegex()
+            val emailRegex = "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}".toRegex()
+
+            val exitCode = EngineExecutor.executeAgy(
                 context = context,
-                onSuccess = { email ->
-                    mutableUserEmail.value = email
-                    mutableIsAuthenticating.value = false
-                    mutableShowGoogleSignInDialog.value = false
-                    mutablePendingAuthUrl.value = null
-                    onSuccess(email)
-                },
-                onError = { err ->
-                    mutableAuthError.value = err
-                    mutableIsAuthenticating.value = false
-                    onLog("Auth", "Google sign-in error: $err", true)
-                    Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                args = listOf("acp", "--login"),
+                appDataDirOverride = OAuthManager.cliDataDir(context, loginDataDir),
+                onOutputLine = { line, isError ->
+                    val trimmed = line.trim()
+                    val match = authUrlRegex.find(trimmed)
+                    if (match != null) {
+                        mutablePendingAuthUrl.value = match.value
+                        mutableShowGoogleSignInDialog.value = true
+                    }
+                    if (mutableCliDetectedEmail.value == null) {
+                        emailRegex.find(trimmed)?.value?.let { found ->
+                            if (!found.endsWith("@googleusercontent.com", ignoreCase = true)) {
+                                mutableCliDetectedEmail.value = found
+                            }
+                        }
+                    }
+                    onLog("Auth", line, isError)
                 }
             )
+            cliLoginJob = null
+            mutableIsAuthenticating.value = false
+
+            if (cliLoginCancelled) {
+                pendingLoginDataDir = null
+                pendingLoginEmailHint = null
+                return@launch
+            }
+
+            // Sukses = CLI resmi menulis file token-nya sendiri (cek keberadaan saja).
+            val loggedIn = OAuthManager.hasTokenForDataDir(context, loginDataDir)
+            if (loggedIn) {
+                val email = mutableCliDetectedEmail.value ?: pendingLoginEmailHint
+                val name = email?.substringBefore("@")?.takeIf { it.isNotBlank() } ?: "Akun Google"
+                if (!email.isNullOrBlank()) {
+                    OAuthManager.saveUserProfile(context, email, name, null)
+                }
+                AccountManager.saveOrUpdateAccount(
+                    context = context,
+                    email = email ?: "",
+                    name = name,
+                    picture = null,
+                    dataDir = loginDataDir,
+                    makeActive = true
+                )
+                OAuthManager.invalidateCache()
+                OAuthManager.syncActiveDataDirPointer(context)
+                mutablePendingAuthUrl.value = null
+                mutableShowGoogleSignInDialog.value = false
+                onSuccess(email)
+            } else {
+                mutableAuthError.value = "Login tidak selesai (CLI tidak menulis token). Coba lagi."
+                onLog("Auth", "CLI login finished without writing a token (exit=$exitCode)", true)
+            }
+            pendingLoginDataDir = null
+            pendingLoginEmailHint = null
         }
+        cliLoginJob = job
     }
 
     fun onActivityResume(
@@ -213,7 +302,7 @@ class AuthDelegate {
         onAccountChangeDetected: (String) -> Unit
     ) {
         onCheckUpdates(context)
-        OAuthManager.checkAndImportExistingToken(context)
+        AccountManager.importExistingLoginIfEmpty(context)
         val email = OAuthManager.getUserEmail(context)
         if (email != null && email != mutableUserEmail.value) {
             mutableUserEmail.value = email
@@ -223,18 +312,17 @@ class AuthDelegate {
                 val pic = OAuthManager.getUserPicture(context)
                 if (!pic.isNullOrBlank()) {
                     mutableUserPicture.value = pic
-                } else {
-                    scope.launch {
-                        val userInfo = OAuthManager.fetchUserInfo(context)
-                        if (!userInfo?.picture.isNullOrBlank()) {
-                            mutableUserPicture.value = userInfo?.picture
-                        }
-                    }
                 }
             }
         }
     }
 
+    /**
+     * Meneruskan kode otorisasi yang ditempel pengguna ke stdin proses CLI resmi
+     * yang sedang berjalan (proses `agy acp --login` atau turn `agy acp` yang
+     * meminta login). Aplikasi TIDAK menukar kode itu sendiri dan TIDAK menerima
+     * JSON token tempelan — keduanya dihapus dari versi upstream.
+     */
     fun exchangeManualAuthCode(
         context: Context,
         rawCodeOrToken: String,
@@ -245,6 +333,12 @@ class AuthDelegate {
     ) {
         var trimmed = rawCodeOrToken.trim()
         if (trimmed.isEmpty()) return
+
+        if (trimmed.startsWith("{")) {
+            mutableAuthError.value = "Tempel kode otorisasi dari browser, bukan JSON token."
+            Toast.makeText(context, "Tempel kode otorisasi dari browser, bukan JSON token.", Toast.LENGTH_LONG).show()
+            return
+        }
 
         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
             try {
@@ -261,39 +355,20 @@ class AuthDelegate {
             } catch (_: Exception) {}
         }
 
+        // Satu-satunya jalur: teruskan kode ke stdin CLI resmi yang sedang berjalan.
         val sent = EngineExecutor.writeToAgyStdin(trimmed)
         if (sent) {
             mutableShowGoogleSignInDialog.value = false
             mutablePendingAuthUrl.value = null
-            onLog("Auth", "Submitted authorization code directly to active engine stdin", false)
+            onLog("Auth", "Submitted authorization code to the official CLI stdin", false)
             Toast.makeText(context, context.getString(R.string.auth_verifying_code), Toast.LENGTH_SHORT).show()
             onStdinSent()
             return
         }
 
-        scope.launch {
-            mutableIsAuthenticating.value = true
-            mutableAuthError.value = null
-            onLog("Auth", "Processing authentication code/token...", false)
-
-            OAuthManager.exchangeCodeDirectly(
-                context = context,
-                rawInput = trimmed,
-                onSuccess = { email ->
-                    mutableUserEmail.value = email
-                    mutableIsAuthenticating.value = false
-                    mutableShowGoogleSignInDialog.value = false
-                    mutablePendingAuthUrl.value = null
-                    onSuccess(email)
-                },
-                onError = { err ->
-                    mutableAuthError.value = err
-                    mutableIsAuthenticating.value = false
-                    onLog("Auth", "Google sign-in error: $err", true)
-                    Toast.makeText(context, err, Toast.LENGTH_LONG).show()
-                }
-            )
-        }
+        mutableAuthError.value = "Tidak ada proses login CLI yang berjalan. Mulai login dulu."
+        onLog("Auth", "No CLI login process is running to receive the code", true)
+        Toast.makeText(context, "Tidak ada proses login CLI yang berjalan. Mulai login dulu.", Toast.LENGTH_LONG).show()
     }
 
     fun signOutGoogle(
@@ -301,10 +376,22 @@ class AuthDelegate {
         onSignedOut: () -> Unit,
         onLog: (String, String) -> Unit
     ) {
-        OAuthManager.clearToken(context)
+        val active = AccountManager.getActiveAccount(context)
+        if (active != null) {
+            val removed = AccountManager.removeAccount(context, active.id)
+            if (removed != null) {
+                OAuthManager.clearTokenForDataDir(context, removed.dataDir)
+            }
+        } else {
+            OAuthManager.clearToken(context)
+        }
+        OAuthManager.clearUserProfile(context)
+        OAuthManager.invalidateCache()
+        OAuthManager.syncActiveDataDirPointer(context)
         mutableUserEmail.value = null
         mutableUserName.value = ""
         mutableUserPicture.value = null
+        mutableAccounts.value = AccountManager.getAccounts(context)
 
         val prefs = context.getSharedPreferences(AntigravityViewModel.PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit()

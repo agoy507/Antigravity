@@ -94,11 +94,6 @@ object EngineExecutor {
         }
 
         try {
-            OAuthManager.checkAndImportExistingToken(context)
-            OAuthManager.syncCompanionStateFiles(context)
-        } catch (e: Exception) {}
-
-        try {
             val pb = ProcessBuilder(bashBin, "-c", command)
             pb.directory(targetCwd)
 
@@ -138,7 +133,7 @@ object EngineExecutor {
             env["GODEBUG"] = "netdns=go"
             env["AGY_APPLICATION_ID"] = context.packageName
             env["APPLICATION_ID"] = context.packageName
-            env["ANTIGRAVITY_APP_DATA_DIR"] = File(homeDir, ".gemini/antigravity-cli").apply { mkdirs() }.absolutePath
+            env["ANTIGRAVITY_APP_DATA_DIR"] = OAuthManager.activeCliDataDir(context).apply { mkdirs() }.absolutePath
 
             val process = pb.start()
 
@@ -214,6 +209,7 @@ object EngineExecutor {
         context: Context,
         args: List<String>,
         workingDir: File? = null,
+        appDataDirOverride: File? = null,
         onOutputLine: (String, Boolean) -> Unit
     ): Int = withContext(Dispatchers.IO) {
         val filesDir = context.filesDir
@@ -239,11 +235,10 @@ object EngineExecutor {
         val tmpDir = File(filesDir, "tmp").apply { mkdirs() }
         val certFile = File(prefixDir, "etc/tls/cert.pem")
         val targetCwd = if (workingDir != null && workingDir.exists() && workingDir.isDirectory) workingDir else homeDir
+        val cliDataDir = appDataDirOverride ?: OAuthManager.activeCliDataDir(context)
 
         try {
             BootstrapInstaller.ensurePermissions(context)
-            OAuthManager.checkAndImportExistingToken(context)
-            OAuthManager.syncCompanionStateFiles(context)
 
             val gitConfig = File(homeDir, ".gitconfig")
             val safeLine = "[safe]\n\tdirectory = *\n"
@@ -266,7 +261,7 @@ object EngineExecutor {
             val candidateConfigs = listOf(
                 File(rootConfig, "config.json"),
                 File(homeConfig, "config.json"),
-                File(homeDir, ".gemini/antigravity-cli/settings.json")
+                File(cliDataDir, "settings.json")
             )
             for (cf in candidateConfigs) {
                 try {
@@ -337,7 +332,7 @@ object EngineExecutor {
                 env["GODEBUG"] = "netdns=cgo"
                 env["AGY_APPLICATION_ID"] = context.packageName
                 env["APPLICATION_ID"] = context.packageName
-                env["ANTIGRAVITY_APP_DATA_DIR"] = File(homeDir, ".gemini/antigravity-cli").apply { mkdirs() }.absolutePath
+                env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
 
                 streamProcess(pb, onOutputLine)
             } catch (e: Exception) {
@@ -391,7 +386,7 @@ object EngineExecutor {
                 env["GODEBUG"] = "netdns=cgo"
                 env["AGY_APPLICATION_ID"] = context.packageName
                 env["APPLICATION_ID"] = context.packageName
-                env["ANTIGRAVITY_APP_DATA_DIR"] = File(homeDir, ".gemini/antigravity-cli").apply { mkdirs() }.absolutePath
+                env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
                 streamProcess(pb, onOutputLine)
             } catch (e: Exception) {
                 onOutputLine("Engine wrapper execution failed: ${e.message}", true)
@@ -581,8 +576,6 @@ object EngineExecutor {
 
         try {
             BootstrapInstaller.ensurePermissions(context)
-            OAuthManager.checkAndImportExistingToken(context)
-            OAuthManager.syncCompanionStateFiles(context)
 
             val gitConfig = File(homeDir, ".gitconfig")
             val safeLine = "[safe]\n\tdirectory = *\n"
@@ -681,7 +674,7 @@ object EngineExecutor {
         env["GODEBUG"] = "netdns=cgo"
         env["AGY_APPLICATION_ID"] = context.packageName
         env["APPLICATION_ID"] = context.packageName
-        env["ANTIGRAVITY_APP_DATA_DIR"] = File(homeDir, ".gemini/antigravity-cli").apply { mkdirs() }.absolutePath
+        env["ANTIGRAVITY_APP_DATA_DIR"] = OAuthManager.activeCliDataDir(context).apply { mkdirs() }.absolutePath
 
         val process = try {
             pb.start()
@@ -1212,7 +1205,7 @@ object EngineExecutor {
         env["GODEBUG"] = "netdns=cgo"
         env["AGY_APPLICATION_ID"] = context.packageName
         env["APPLICATION_ID"] = context.packageName
-        env["ANTIGRAVITY_APP_DATA_DIR"] = File(homeDir, ".gemini/antigravity-cli").apply { mkdirs() }.absolutePath
+        env["ANTIGRAVITY_APP_DATA_DIR"] = OAuthManager.activeCliDataDir(context).apply { mkdirs() }.absolutePath
 
         val process = try {
             pb.start()

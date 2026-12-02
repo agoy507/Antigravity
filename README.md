@@ -24,6 +24,25 @@
 
 Antigravity for Android runs Google Antigravity AI coding agents on Android devices. It provides a standalone ARM64 Linux userspace with a native Jetpack Compose UI, enabling the agent to inspect workspace files, edit code, and run terminal commands (`git`, `bash`, `python`, `pkg`) directly on your phone without a PC.
 
+## Fork Notes (agoy507/Antigravity, v1.0.3-fork)
+
+This fork changes how the app authenticates, to follow the Antigravity Terms of Service updated 1 December 2026 (clause 6): credentials must not be used directly inside third-party software, and the Antigravity runtime must not be modified.
+
+**What changed vs upstream (KuatoDev/Antigravity v1.0.2):**
+- **Login is now done by the official Google CLI.** Tapping Sign In runs `agy acp --login`; the CLI prints its own Google login link, the user authorizes in the browser, and pastes the authorization code back — the app only forwards that code to the CLI's stdin. The CLI exchanges the code and writes its own token file.
+- **All app-side OAuth was removed:** the hardcoded OAuth `CLIENT_ID`/`CLIENT_SECRET`, the app's own PKCE flow (local listener on :8085), token exchange/refresh, reading token file contents, and pasting raw token JSON. The app only checks whether the CLI's token file *exists* — it never reads its contents.
+- **No more binary patching.** The upstream build patched the official `agy` binary at byte level (syscall renames, path rewrites) and patched `libc.so.6` paths. This fork ships the official binary unmodified. The core-update smoke test (`agy --version`) now guards updates: if the pristine binary cannot run on the device, the update fails and the old binary is restored.
+- **Quota/tier without the app token.** Direct calls to Google's internal Cloud Code APIs with a Bearer token were removed. Quota now comes only from `agy /usage` and the local Language Server on loopback. The subscription tier is no longer fetched (shown as unknown).
+- **Multi-account via per-account CLI data dirs.** Each account keeps its own `antigravity-cli-*` data dir, so switching accounts never rewrites a token file. Account records store metadata only (email/name/picture/tier).
+- **The access token is no longer displayed or copyable** anywhere in the UI.
+
+**Known limitations (see ROMBAK.md for the full list):**
+- Whether the unmodified official `agy` binary actually runs on Android (no syscall patches) is **unverified** — it must be tested on a real device. If it crashes, full "unmodified harness" compliance is not achievable on Android and only the auth-side fix stands.
+- DNS behaviour without the `libc.so.6` resolv.conf path patch is untested on-device.
+- The background `agy-daemon` still uses the default account data dir.
+
+Original upstream project: [KuatoDev/Antigravity](https://github.com/KuatoDev/Antigravity) — all credit to Vern (KuatoDev) and contributors (see About in the app). Licensed AGPL-3.0 (see LICENSE).
+
 ## Features
 
 - **Jetpack Compose UI**: Lightweight chat interface and code editor built for mobile.
