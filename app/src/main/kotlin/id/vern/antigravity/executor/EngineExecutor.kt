@@ -337,7 +337,21 @@ object EngineExecutor {
                 env["TERM"] = "xterm-256color"
                 env["LANG"] = "en_US.UTF-8"
                 val extraGitPath = if (validGitExec != null) ":${validGitExec.absolutePath}" else ""
-                env["PATH"] = "${File(prefixDir, "bin").absolutePath}:${File(engineDir, "bin").absolutePath}$extraGitPath:/system/bin"
+                // Saat login (`agy acp --login`), `oauthMethod.StartInteractive` memanggil
+                // `go OpenBrowser(url)` jika SSH_CLIENT/SSH_TTY/SSH_CONNECTION kosong.
+                // Di Android, usr/bin memiliki symlink `xdg-open -> termux-open`, sehingga
+                // `exec.LookPath("xdg-open")` memanggil `syscall.faccessat2` (#439) yang
+                // diblokir seccomp Android (SIGSYS -> exit 2). Set SSH_CONNECTION=1 agar
+                // CLI melewati `OpenBrowser` (URL tetap dicetak ke stdout dan dibuka
+                // lewat UI dialog), serta kecualikan usr/bin dari PATH saat login.
+                env["PATH"] = if (isLogin) {
+                    "${File(engineDir, "bin").absolutePath}:/system/bin"
+                } else {
+                    "${File(prefixDir, "bin").absolutePath}:${File(engineDir, "bin").absolutePath}$extraGitPath:/system/bin"
+                }
+                if (isLogin) {
+                    env["SSH_CONNECTION"] = "1"
+                }
                 val ldPaths = mutableListOf(prefixLib.absolutePath, "/system/lib64")
                 env["LD_LIBRARY_PATH"] = ldPaths.joinToString(":")
                 if (certFile.exists()) {
@@ -349,7 +363,7 @@ object EngineExecutor {
                 env["APPLICATION_ID"] = context.packageName
                 env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
 
-                if (isLogin) lastLoginLaunchInfo += " | cmd=${cmdList.joinToString(" ")}"
+                if (isLogin) lastLoginLaunchInfo += " | SSH_CONNECTION=1 | cmd=${cmdList.joinToString(" ")}"
                 streamProcess(pb, onOutputLine, isLogin)
             } catch (e: Exception) {
                 onOutputLine("Direct engine execution failed: ${e.message}", true)
@@ -391,7 +405,14 @@ object EngineExecutor {
                 if (validGitExec != null) env["GIT_EXEC_PATH"] = validGitExec.absolutePath
                 env["GIT_TEMPLATE_DIR"] = validGitTemplate.absolutePath
                 val extraGitPath = if (validGitExec != null) ":${validGitExec.absolutePath}" else ""
-                env["PATH"] = "${File(prefixDir, "bin").absolutePath}:${File(engineDir, "bin").absolutePath}$extraGitPath:/system/bin"
+                env["PATH"] = if (isLogin) {
+                    "${File(engineDir, "bin").absolutePath}:/system/bin"
+                } else {
+                    "${File(prefixDir, "bin").absolutePath}:${File(engineDir, "bin").absolutePath}$extraGitPath:/system/bin"
+                }
+                if (isLogin) {
+                    env["SSH_CONNECTION"] = "1"
+                }
                 env["TERM"] = "xterm-256color"
                 env["LANG"] = "en_US.UTF-8"
                 env["LD_LIBRARY_PATH"] = "${prefixLib.absolutePath}:/system/lib64"
@@ -403,7 +424,7 @@ object EngineExecutor {
                 env["AGY_APPLICATION_ID"] = context.packageName
                 env["APPLICATION_ID"] = context.packageName
                 env["ANTIGRAVITY_APP_DATA_DIR"] = cliDataDir.apply { mkdirs() }.absolutePath
-                if (isLogin) lastLoginLaunchInfo += " | cmd=${cmdList.joinToString(" ")}"
+                if (isLogin) lastLoginLaunchInfo += " | SSH_CONNECTION=1 | cmd=${cmdList.joinToString(" ")}"
                 streamProcess(pb, onOutputLine, isLogin)
             } catch (e: Exception) {
                 onOutputLine("Engine wrapper execution failed: ${e.message}", true)

@@ -9,6 +9,7 @@ import id.vern.antigravity.oauth.StoredAccount
 import id.vern.antigravity.oauth.AccountManager
 import id.vern.antigravity.oauth.OAuthManager
 import id.vern.antigravity.executor.EngineExecutor
+import id.vern.antigravity.install.CoreUpdateManager
 import id.vern.antigravity.service.AgyModelsService
 import id.vern.antigravity.service.CoreServerService
 import id.vern.antigravity.util.AppScope
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * FORK (rombak 2026-12-02): login TIDAK LAGI dilakukan aplikasi.
@@ -211,6 +213,13 @@ class AuthDelegate {
      *     selalu kosong) — pesan error kini menampilkan ekor stdout + info
      *     peluncuran, dan membedakan "CLI mati tanpa output" (kemungkinan gagal
      *     startup) dari "CLI sempat menulis output lalu mati".
+     *  4. INSTRUMENTASI 2026-12-02: login dijalankan dengan flag
+     *     `--cli_log_file` supaya CLI menulis log internalnya sendiri
+     *     (glog: server.go/browser.go). Penyebab exit=2 tidak bisa direproduksi
+     *     di VM (stdin EOF→1, pipe terbuka→menunggu, localhost rusak→menunggu,
+     *     env app→menunggu, kode salah→1) — satu-satunya cara mengetahuinya
+     *     adalah log internal CLI di HP. File log dibaca setelah login gagal
+     *     dan ekornya masuk ke Logs aplikasi + pesan error dialog.
      */
     fun startGoogleSignIn(
         context: Context,
@@ -240,6 +249,12 @@ class AuthDelegate {
             CoreServerService.startService(context)
         } catch (e: Exception) {}
 
+        // INSTRUMENTASI 2026-12-02: file log internal CLI untuk percobaan ini.
+        // Dihapus dulu supaya tiap percobaan mulai dari file kosong — isi file
+        // setelah login gagal PASTI berasal dari percobaan ini, bukan yang lama.
+        val cliLogFile = File(context.filesDir, "agy-login.log")
+        try { if (cliLogFile.exists()) cliLogFile.delete() } catch (_: Exception) {}
+
         mutableIsCliLoginRunning.value = true
         val job = AppScope.scope.launch {
             mutableIsAuthenticating.value = true
@@ -266,7 +281,7 @@ class AuthDelegate {
             val exitCode = try {
                 EngineExecutor.executeAgy(
                     context = context,
-                    args = listOf("acp", "--login"),
+                    args = listOf("acp", "--login", "--cli_log_file", cliLogFile.absolutePath),
                     appDataDirOverride = OAuthManager.cliDataDir(context, loginDataDir),
                     isLogin = true,
                     onOutputLine = { line, isError ->
@@ -323,15 +338,27 @@ class AuthDelegate {
                 onSuccess(email)
             } else {
                 // Proses login berhenti tanpa menulis token: tampilkan penyebab
-                // sebenarnya (exit code + ekor stdout/stderr CLI + info peluncuran)
-                // dan kembalikan dialog ke state awal supaya pengguna bisa mulai
-                // login lagi — bukan jalan buntu dengan URL basi.
+                // sebenarnya (exit code + ekor stdout/stderr CLI + ekor log
+                // internal CLI + versi CLI + info peluncuran) dan kembalikan
+                // dialog ke state awal supaya pengguna bisa mulai login lagi —
+                // bukan jalan buntu dengan URL basi.
                 val info = EngineExecutor.getLoginExitInfo()
                 val urlSeen = mutablePendingAuthUrl.value != null
-                val detail = buildLoginFailureDetail(info, urlSeen)
+                val cliLogTail = readCliLogTail(cliLogFile, 20)
+                val cliLogNote = when {
+                    !cliLogFile.isFile -> "cli_log_file tidak terbentuk"
+                    cliLogTail.isEmpty() -> "cli_log_file kosong"
+                    else -> "cli_log ${cliLogTail.size} baris"
+                }
+                val cliVersion = try {
+                    CoreUpdateManager.getCurrentVersion(context)
+                } catch (_: Exception) {
+                    "?"
+                }
+                val detail = buildLoginFailureDetail(info, urlSeen, cliLogTail.takeLast(3))
                 mutableAuthError.value = "Proses login berhenti (exit=${info.exitCode ?: exitCode}): $detail. Tekan 'Start Official CLI Login' untuk memulai lagi."
                 mutablePendingAuthUrl.value = null
-                onLog("Auth", "CLI login finished without writing a token (exit=$exitCode, recorded exit=${info.exitCode}, urlSeen=$urlSeen, hadOutput=${info.hadOutput}, stdout: ${info.stdoutTail.ifBlank { "-" }}, stderr: ${info.stderrTail.ifBlank { "-" }}, launch: ${info.launchInfo})", true)
+                onLog("Auth", "CLI login finished without writing a token (exit=$exitCode, recorded exit=${info.exitCode}, cliVersion=$cliVersion, urlSeen=$urlSeen, hadOutput=${info.hadOutput}, stdout: ${info.stdoutTail.ifBlank { "-" }}, stderr: ${info.stderrTail.ifBlank { "-" }}, cliLog: $cliLogNote: ${cliLogTail.joinToString(" | ").ifBlank { "-" }}, launch: ${info.launchInfo})", true)
             }
             pendingLoginDataDir = null
             pendingLoginEmailHint = null
@@ -347,8 +374,17 @@ class AuthDelegate {
      * penyebab. Ekor stdout ditampilkan dulu, lalu stderr; keduanya kosong berarti
      * CLI mati tanpa output sama sekali (kemungkinan gagal startup). URL auth
      * tidak pernah ditampilkan lengkap — hanya dicatat sempat tampil atau tidak.
+     *
+     * INSTRUMENTASI 2026-12-02: ekor log internal CLI (via --cli_log_file,
+     * maks 3 baris terakhir) ditambahkan bila ada isinya — log inilah yang
+     * menunjukkan sejauh mana CLI sampai sebelum mati (mis. berhenti tepat
+     * setelah "starting OAuth flow").
      */
-    private fun buildLoginFailureDetail(info: EngineExecutor.LoginExitInfo, urlSeen: Boolean): String {
+    private fun buildLoginFailureDetail(
+        info: EngineExecutor.LoginExitInfo,
+        urlSeen: Boolean,
+        cliLogTail: List<String> = emptyList()
+    ): String {
         val parts = listOf(info.stdoutTail, info.stderrTail).filter { it.isNotBlank() }
         val base = if (parts.isEmpty()) {
             "tidak ada keterangan — CLI mati tanpa output sama sekali (kemungkinan gagal startup)"
@@ -356,7 +392,53 @@ class AuthDelegate {
             parts.joinToString(" | ")
         }
         val urlNote = if (urlSeen) "URL login sempat tampil" else "URL login tidak tampil"
-        return "$base ($urlNote)"
+        val logNote = if (cliLogTail.isNotEmpty()) {
+            " Log CLI: ${cliLogTail.joinToString(" | ")}"
+        } else {
+            ""
+        }
+        return "$base ($urlNote)$logNote"
+    }
+
+    /**
+     * INSTRUMENTASI 2026-12-02: baca ekor file log internal CLI.
+     *
+     * File ditulis CLI sendiri via flag --cli_log_file (format glog, mis.
+     * "I1202 ... browser.go:56] consumerOAuth: starting OAuth flow"). Jika Go
+     * runtime crash (SIGSYS/panic/fatal error), stack trace + dump register di
+     * akhir file (~280 baris) akan menenggelamkan baris penyebab aslinya — jadi
+     * bila ditemukan baris crash Go, ringkasan 3 baris (headline + PC + frame
+     * pertama) ditempatkan di akhir agar selalu tampil di dialog maupun Logs.
+     * URL auth disamarkan dan tiap baris dipotong ~120 karakter, sama seperti
+     * sanitasi di EngineExecutor. Kembalikan list kosong bila file tidak ada/kosong —
+     * pemanggil yang menulis keterangan eksplisitnya ("tidak terbentuk").
+     */
+    private fun readCliLogTail(file: File, maxLines: Int): List<String> {
+        if (maxLines <= 0) return emptyList()
+        return try {
+            if (!file.isFile || file.length() == 0L) return emptyList()
+            val urlPattern = Regex("https://accounts\\.google\\.com/o/oauth2/auth\\S*")
+            val crashPattern = Regex("^(SIG[A-Z0-9]+:|fatal error:|panic:|runtime: )")
+            val sanitized = file.readLines()
+                .filter { it.isNotBlank() }
+                .map { line ->
+                    val redacted = urlPattern.replace(line, "[URL login]")
+                    if (redacted.length > 120) redacted.take(120) + "…" else redacted
+                }
+            if (sanitized.isEmpty()) return emptyList()
+            val crashIdx = sanitized.indexOfFirst { crashPattern.containsMatchIn(it) }
+            if (crashIdx >= 0) {
+                val crashWindow = minOf(3, maxLines)
+                val preCrash = sanitized.subList(0, crashIdx)
+                    .takeLast((maxLines - crashWindow).coerceAtLeast(0))
+                val crashSummary = sanitized.subList(crashIdx, minOf(sanitized.size, crashIdx + crashWindow))
+                preCrash + crashSummary
+            } else {
+                sanitized.takeLast(maxLines)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     fun onActivityResume(
@@ -436,14 +518,21 @@ class AuthDelegate {
         // mulai login lagi — bukan jalan buntu.
         val info = EngineExecutor.getLoginExitInfo()
         val urlSeen = mutablePendingAuthUrl.value != null
+        // Ekor log internal CLI hanya relevan bila login memang pernah jalan
+        // (exit tercatat); bila tidak, file itu sisa percobaan lama.
+        val cliLogTail = if (info.exitCode != null) {
+            readCliLogTail(File(context.filesDir, "agy-login.log"), 20)
+        } else {
+            emptyList()
+        }
         mutableIsCliLoginRunning.value = false
         mutablePendingAuthUrl.value = null
         mutableAuthError.value = if (info.exitCode != null) {
-            "Proses login sudah berhenti (exit=${info.exitCode}): ${buildLoginFailureDetail(info, urlSeen)}. Tekan 'Start Official CLI Login' untuk memulai lagi."
+            "Proses login sudah berhenti (exit=${info.exitCode}): ${buildLoginFailureDetail(info, urlSeen, cliLogTail.takeLast(3))}. Tekan 'Start Official CLI Login' untuk memulai lagi."
         } else {
             "Tidak ada proses login CLI yang berjalan. Mulai login dulu."
         }
-        onLog("Auth", "No CLI login process is running to receive the code (recorded exit=${info.exitCode}, urlSeen=$urlSeen, hadOutput=${info.hadOutput}, stdout: ${info.stdoutTail.ifBlank { "-" }}, stderr: ${info.stderrTail.ifBlank { "-" }}, launch: ${info.launchInfo})", true)
+        onLog("Auth", "No CLI login process is running to receive the code (recorded exit=${info.exitCode}, urlSeen=$urlSeen, hadOutput=${info.hadOutput}, stdout: ${info.stdoutTail.ifBlank { "-" }}, stderr: ${info.stderrTail.ifBlank { "-" }}, cliLog: ${cliLogTail.joinToString(" | ").ifBlank { "-" }}, launch: ${info.launchInfo})", true)
         Toast.makeText(context, mutableAuthError.value, Toast.LENGTH_LONG).show()
     }
 
